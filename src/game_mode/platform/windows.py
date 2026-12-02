@@ -12,6 +12,8 @@ import time
 from typing import Any
 
 from game_mode.config import (
+    DEFAULT_STREAMING_APPS,
+    DEFAULT_VOICE_APPS,
     PROTECTED_SYSTEM_PROCESSES,
     FocusAssistConfig,
     PowerConfig,
@@ -33,6 +35,7 @@ PROCESS_SET_QUOTA = 0x0100
 PROCESS_SET_INFORMATION = 0x0200
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 HIGH_PRIORITY_CLASS = 0x00000080
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
 NORMAL_PRIORITY_CLASS = 0x00000020
 PROCESS_POWER_THROTTLING_CLASS = 4
 PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
@@ -61,11 +64,18 @@ UTILITY_RESUME_ARGS: dict[str, tuple[str, ...]] = {
     "onedrive": ("/resume",),
 }
 
-# HKCU Game Mode / Game DVR DWORD targets: (subkey, value_name, desired_game_mode_value)
+# HKCU Game Mode / Game DVR / Game Bar / DWM Transparency DWORD targets:
+# (subkey, value_name, desired_game_mode_value)
 GAME_DVR_TARGETS: tuple[tuple[str, str, int], ...] = (
     (r"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1),
+    (r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled", 0),
     (r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0),
     (r"System\GameConfigStore", "HistoricalCaptureEnabled", 0),
+    (r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0),
+)
+
+DEFAULT_REALTIME_PROTECTED_NAMES: frozenset[str] = frozenset(
+    {n.strip().lower() for n in (*DEFAULT_STREAMING_APPS, *DEFAULT_VOICE_APPS)}
 )
 
 # Well-known Windows power scheme GUIDs
@@ -434,7 +444,7 @@ class WindowsPlatform(PlatformBackend):
             logger.warning("Could not write notification registry key: %s", exc)
             return False
 
-    def _broadcast_setting_change(self) -> None:
+    def _broadcast_setting_change(self, area: str = "Policy") -> None:
         try:
             HWND_BROADCAST = 0xFFFF
             WM_SETTINGCHANGE = 0x001A
@@ -444,7 +454,7 @@ class WindowsPlatform(PlatformBackend):
                 HWND_BROADCAST,
                 WM_SETTINGCHANGE,
                 0,
-                "Policy",
+                area,
                 SMTO_ABORTIFHUNG,
                 1000,
                 ctypes.byref(result),
@@ -673,10 +683,16 @@ class WindowsPlatform(PlatformBackend):
             return False
 
     # ------------------------------------------------------------------
-    # 1. Game Process Priority & Anti-Power Throttling (EcoQoS)
+    # 1. Game & Streaming Co-Pilot Process Priority & Anti-Power Throttling
     # ------------------------------------------------------------------
-    def boost_game_processes(self, processes: list[ProcessInfo]) -> list[int]:
-        """Set watched game PIDs to HIGH_PRIORITY_CLASS and disable EcoQoS throttling."""
+    def _boost_processes_with_priority(
+        self,
+        processes: list[ProcessInfo],
+        *,
+        priority_class: int,
+        priority_label: str,
+        role_label: str,
+    ) -> list[int]:
         boosted: list[int] = []
         seen_pids: set[int] = set()
         my_pid = os.getpid()
@@ -697,10 +713,10 @@ class WindowsPlatform(PlatformBackend):
 
             handle = kernel32.OpenProcess(access, False, proc.pid)
             if not handle:
-                logger.debug("OpenProcess denied/failed for game %s (pid=%d).", proc.name, proc.pid)
+                logger.debug("OpenProcess denied/failed for %s %s (pid=%d).", role_label, proc.name, proc.pid)
                 continue
             try:
-                prio_ok = bool(kernel32.SetPriorityClass(handle, HIGH_PRIORITY_CLASS))
+                prio_ok = bool(kernel32.SetPriorityClass(handle, priority_class))
                 throttle = PROCESS_POWER_THROTTLING_STATE(
                     Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                     ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -717,15 +733,18 @@ class WindowsPlatform(PlatformBackend):
                 if prio_ok or throttle_ok:
                     boosted.append(proc.pid)
                     logger.info(
-                        "[ENTER] Boosted game process %s (pid=%d, high_priority=%s, ecoqos_disabled=%s)",
+                        "[ENTER] Boosted %s process %s (pid=%d, priority=%s=%s, ecoqos_disabled=%s)",
+                        role_label,
                         proc.name,
                         proc.pid,
+                        priority_label,
                         prio_ok,
                         throttle_ok,
                     )
             except Exception as exc:
                 logger.warning(
-                    "[ERROR] Failed to boost game process %s (pid=%d): %s",
+                    "[ERROR] Failed to boost %s process %s (pid=%d): %s",
+                    role_label,
                     proc.name,
                     proc.pid,
                     exc,
@@ -734,6 +753,24 @@ class WindowsPlatform(PlatformBackend):
                 kernel32.CloseHandle(handle)
 
         return boosted
+
+    def boost_game_processes(self, processes: list[ProcessInfo]) -> list[int]:
+        """Set watched game PIDs to HIGH_PRIORITY_CLASS and disable EcoQoS throttling."""
+        return self._boost_processes_with_priority(
+            processes,
+            priority_class=HIGH_PRIORITY_CLASS,
+            priority_label="HIGH",
+            role_label="game",
+        )
+
+    def boost_streaming_processes(self, processes: list[ProcessInfo]) -> list[int]:
+        """Set live streaming co-pilot PIDs to ABOVE_NORMAL_PRIORITY_CLASS and disable EcoQoS."""
+        return self._boost_processes_with_priority(
+            processes,
+            priority_class=ABOVE_NORMAL_PRIORITY_CLASS,
+            priority_label="ABOVE_NORMAL",
+            role_label="streaming",
+        )
 
     def restore_game_processes(self, pids: list[int]) -> list[int]:
         """Restore NORMAL_PRIORITY_CLASS and clear EcoQoS mask on still-running boosted PIDs."""
@@ -929,6 +966,7 @@ class WindowsPlatform(PlatformBackend):
                 prev_val if existed else "<absent>",
                 "OK" if ok else "failed",
             )
+        self._broadcast_setting_change("ImmersiveColorSet")
         return snapshots
 
     def restore_game_dvr(self, snapshots: list[RegistryValueSnapshot]) -> bool:
@@ -962,6 +1000,8 @@ class WindowsPlatform(PlatformBackend):
                     "OK" if ok else "failed",
                 )
             all_ok = all_ok and ok
+        if snapshots:
+            self._broadcast_setting_change("ImmersiveColorSet")
         return all_ok
 
     # ------------------------------------------------------------------
@@ -977,7 +1017,11 @@ class WindowsPlatform(PlatformBackend):
         kernel32 = ctypes.windll.kernel32
         psapi = ctypes.windll.psapi
         access = PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
-        protected_names = PROTECTED_SYSTEM_PROCESSES | {n.strip().lower() for n in skip_names if n.strip()}
+        protected_names = (
+            PROTECTED_SYSTEM_PROCESSES
+            | DEFAULT_REALTIME_PROTECTED_NAMES
+            | {n.strip().lower() for n in skip_names if n.strip()}
+        )
         my_pid = os.getpid()
 
         trimmed = 0

@@ -208,6 +208,12 @@ class GameModeController:
                 return game.power_plan
         return self.config.power.target_plan
 
+    def _detect_streaming_processes(self, processes: list[ProcessInfo]) -> list[ProcessInfo]:
+        streaming_names = self.config.normalized_streaming_apps()
+        if not streaming_names:
+            return []
+        return [p for p in processes if p.normalized_name in streaming_names]
+
     def _select_apps_to_close(
         self,
         processes: list[ProcessInfo],
@@ -225,8 +231,11 @@ class GameModeController:
             by_name[norm].append(proc)
             display_names.setdefault(norm, proc.name)
 
-        # Never close watched games, paused background utilities, or apps kept by an active game
-        keep_set: set[str] = set(paused_process_names or set())
+        # Never close watched games, paused background utilities, live streaming/voice apps,
+        # or apps kept by an active game
+        keep_set: set[str] = (
+            set(paused_process_names or set()) | self.config.protected_realtime_apps()
+        )
         for game in self.config.games:
             keep_set.update(game.normalized_processes())
         for game in games:
@@ -290,17 +299,38 @@ class GameModeController:
 
         return selected
 
-    def _boost_new_game_procs_locked(self, matched_procs: list[ProcessInfo]) -> None:
-        """Boost any newly spawned watched game PIDs during an active session."""
-        if not self.config.boost_game_priority or self._snapshot is None or not matched_procs:
+    def _boost_new_active_procs_locked(
+        self,
+        matched_game_procs: list[ProcessInfo],
+        all_processes: list[ProcessInfo],
+    ) -> None:
+        """Boost any newly spawned watched game PIDs (HIGH) and streaming co-pilot PIDs (ABOVE_NORMAL)."""
+        if not self.config.boost_game_priority or self._snapshot is None:
             return
-        already_boosted = set(self._snapshot.boosted_game_pids)
-        new_procs = [p for p in matched_procs if p.pid not in already_boosted]
-        if not new_procs:
-            return
-        newly_boosted = self.platform.boost_game_processes(new_procs)
-        if newly_boosted:
-            self._snapshot.boosted_game_pids.extend(newly_boosted)
+        updated = False
+
+        if matched_game_procs:
+            already_game = set(self._snapshot.boosted_game_pids)
+            new_game_procs = [p for p in matched_game_procs if p.pid not in already_game]
+            if new_game_procs:
+                newly_boosted = self.platform.boost_game_processes(new_game_procs)
+                if newly_boosted:
+                    self._snapshot.boosted_game_pids.extend(newly_boosted)
+                    updated = True
+
+        streaming_procs = self._detect_streaming_processes(all_processes)
+        if streaming_procs:
+            already_stream = set(self._snapshot.boosted_streaming_pids) | set(
+                self._snapshot.boosted_game_pids
+            )
+            new_stream_procs = [p for p in streaming_procs if p.pid not in already_stream]
+            if new_stream_procs:
+                newly_stream = self.platform.boost_streaming_processes(new_stream_procs)
+                if newly_stream:
+                    self._snapshot.boosted_streaming_pids.extend(newly_stream)
+                    updated = True
+
+        if updated:
             self.state_store.save(self._snapshot)
 
     # ------------------------------------------------------------------
@@ -339,7 +369,7 @@ class GameModeController:
                 self.config.focus_assist.wnf_mode,
             )
 
-        # 3. Disable silent background Game DVR & force Windows Game Mode
+        # 3. Disable silent background Game DVR, DWM transparency & Game Bar overlay
         previous_game_dvr: list[RegistryValueSnapshot] = []
         if self.config.disable_background_recording:
             previous_game_dvr = self.platform.configure_game_dvr()
@@ -351,7 +381,7 @@ class GameModeController:
             paused_utilities = self.platform.pause_background_utilities(processes)
             paused_proc_names = {u.process_name.strip().lower() for u in paused_utilities}
 
-        # Close configured/heavy background apps (skipping utilities already paused cleanly)
+        # Close configured/heavy background apps (skipping paused utilities & streaming/voice apps)
         closed_records: list[ClosedAppRecord] = []
         closed_pids: set[int] = set()
         for app_name, app_procs, rule in self._select_apps_to_close(
@@ -376,20 +406,32 @@ class GameModeController:
                     record.relaunch,
                 )
 
-        # 1. Boost watched game process priority & disable EcoQoS throttling
+        # 1. Boost watched game PIDs (HIGH) & live streaming co-pilot PIDs (ABOVE_NORMAL) + EcoQoS off
         boosted_pids: list[int] = []
-        if self.config.boost_game_priority and matched_game_procs:
-            boosted_pids = self.platform.boost_game_processes(matched_game_procs)
+        boosted_streaming_pids: list[int] = []
+        if self.config.boost_game_priority:
+            if matched_game_procs:
+                boosted_pids = self.platform.boost_game_processes(matched_game_procs)
+            streaming_procs = [
+                p
+                for p in self._detect_streaming_processes(processes)
+                if p.pid not in set(boosted_pids)
+            ]
+            if streaming_procs:
+                boosted_streaming_pids = self.platform.boost_streaming_processes(streaming_procs)
 
-        # 4. One-shot Working Set RAM trim on remaining non-protected, non-game user processes
+        # 4. One-shot Working Set RAM trim (skipping games, protected system apps, and streaming/voice apps)
         trimmed_count = 0
         if self.config.trim_background_ram:
             remaining_procs = [p for p in processes if p.pid not in closed_pids]
-            game_pids = {p.pid for p in matched_game_procs}
+            realtime_names = self.config.protected_realtime_apps()
+            skip_pids = {p.pid for p in matched_game_procs} | {
+                p.pid for p in remaining_procs if p.normalized_name in realtime_names
+            }
             trimmed_count = self.platform.trim_background_ram(
                 remaining_procs,
-                skip_pids=game_pids,
-                skip_names=self._all_watched_game_names(),
+                skip_pids=skip_pids,
+                skip_names=self._all_watched_game_names() | realtime_names,
             )
 
         snapshot = SessionSnapshot(
@@ -403,6 +445,7 @@ class GameModeController:
             previous_focus_assist=previous_focus,
             closed_apps=closed_records,
             boosted_game_pids=boosted_pids,
+            boosted_streaming_pids=boosted_streaming_pids,
             paused_utilities=paused_utilities,
             previous_game_dvr=previous_game_dvr,
             trimmed_process_count=trimmed_count,
@@ -426,14 +469,20 @@ class GameModeController:
 
         logger.info("[REVERT] Reverting Game Mode (was triggered by: %s)", snapshot.triggered_by)
 
-        if snapshot.boosted_game_pids:
-            restored_pids = self.platform.restore_game_processes(snapshot.boosted_game_pids)
+        all_boosted_pids = list(
+            dict.fromkeys([*snapshot.boosted_game_pids, *snapshot.boosted_streaming_pids])
+        )
+        if all_boosted_pids:
+            restored_pids = self.platform.restore_game_processes(all_boosted_pids)
             if restored_pids:
-                logger.info("[REVERT] Restored priority/throttling on %d running game pid(s).", len(restored_pids))
+                logger.info(
+                    "[REVERT] Restored NORMAL priority/throttling on %d running process(es).",
+                    len(restored_pids),
+                )
 
         if snapshot.previous_game_dvr:
             ok = self.platform.restore_game_dvr(snapshot.previous_game_dvr)
-            logger.info("[REVERT] GameBar/GameDVR registry restore: %s", "OK" if ok else "failed")
+            logger.info("[REVERT] GameBar/GameDVR/DWM registry restore: %s", "OK" if ok else "failed")
 
         if snapshot.previous_power_plan is not None:
             ok = self.platform.restore_power_plan(snapshot.previous_power_plan)
@@ -570,11 +619,11 @@ class GameModeController:
 
             if self._state == SwitcherState.ACTIVE:
                 if matched_games:
-                    # Keep tracking currently running games & boost any newly appeared game PIDs
+                    # Keep tracking currently running games & boost any newly appeared game/streaming PIDs
                     self._active_games = matched_games
                     if self._snapshot is not None:
                         self._snapshot.game_processes = list(matched_proc_names)
-                    self._boost_new_game_procs_locked(matched_game_procs)
+                    self._boost_new_active_procs_locked(matched_game_procs, processes)
                     return self._state
 
                 # All watched games exited
@@ -599,7 +648,7 @@ class GameModeController:
                     self._active_games = matched_games
                     self._exit_detected_at = None
                     self._set_state(SwitcherState.ACTIVE)
-                    self._boost_new_game_procs_locked(matched_game_procs)
+                    self._boost_new_active_procs_locked(matched_game_procs, processes)
                     return self._state
 
                 assert self._exit_detected_at is not None

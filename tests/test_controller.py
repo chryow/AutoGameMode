@@ -54,7 +54,7 @@ class TestGameModeController(unittest.TestCase):
                     name="CS2",
                     processes=["cs2.exe"],
                     power_plan="ultimate_performance",
-                    extra_close_apps=["Discord.exe"],
+                    extra_close_apps=["Telegram.exe"],
                 ),
             ],
             close_apps=[
@@ -162,15 +162,15 @@ class TestGameModeController(unittest.TestCase):
     def test_per_game_power_plan_override_and_extra_close_apps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             procs = [
-                _make_proc(10, "Discord.exe"),
+                _make_proc(10, "Telegram.exe"),
                 _make_proc(20, "cs2.exe"),
             ]
             ctrl, plat, _ = self._build_env(tmp, initial_procs=procs)
             ctrl.poll_once(now=0.0)
-            # CS2 overrides power_plan to ultimate_performance (duplicated automatically!) and closes Discord
+            # CS2 overrides power_plan to ultimate_performance (duplicated automatically!) and closes Telegram
             self.assertEqual(plat.active_power_plan.name, "Ultimate Performance")
             self.assertIn("power:duplicate:Ultimate Performance", plat.action_log)
-            self.assertNotIn("Discord.exe", {p.name for p in plat.list_processes()})
+            self.assertNotIn("Telegram.exe", {p.name for p in plat.list_processes()})
 
     def test_auto_close_heavy_uses_aggregate_ram_and_respects_safelist(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

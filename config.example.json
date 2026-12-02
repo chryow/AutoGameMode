@@ -7,6 +7,17 @@
   "pause_background_utilities": true,
   "disable_background_recording": true,
   "trim_background_ram": true,
+  "streaming_apps": [
+    "obs64.exe",
+    "obs32.exe",
+    "TikTok LIVE Studio.exe",
+    "MediaSDK_Server.exe"
+  ],
+  "voice_apps": [
+    "Discord.exe",
+    "DiscordPTB.exe",
+    "DiscordCanary.exe"
+  ],
   "log_level": "INFO",
   "log_file": null,
   "power": {

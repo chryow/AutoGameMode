@@ -1,4 +1,4 @@
-"""Mocked unit tests for the four user-mode Windows performance optimizations."""
+"""Mocked unit tests for user-mode Windows performance and live-streaming optimizations."""
 
 from __future__ import annotations
 
@@ -13,7 +13,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from game_mode.config import AppConfig, GameEntry
+from game_mode.config import (
+    AppConfig,
+    AutoCloseHeavyConfig,
+    BackgroundAppRule,
+    GameEntry,
+)
 from game_mode.models import (
     PausedUtilityRecord,
     ProcessInfo,
@@ -24,6 +29,7 @@ from game_mode.models import (
 from game_mode.platform import windows as win_mod
 from game_mode.platform.dry_run import DryRunPlatform
 from game_mode.platform.windows import (
+    ABOVE_NORMAL_PRIORITY_CLASS,
     CREATE_NO_WINDOW,
     HIGH_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS,
@@ -83,8 +89,8 @@ class _FakeWinReg:
         del self.store[k]
 
 
-class TestGamePriorityAndAntiThrottling(unittest.TestCase):
-    """Test #1: HIGH_PRIORITY_CLASS + ProcessPowerThrottling on game PIDs, never on vgc.exe."""
+class TestGameAndStreamingPriority(unittest.TestCase):
+    """Verify HIGH priority for games, ABOVE_NORMAL for OBS/TikTok LIVE Studio, and anti-cheat skipping."""
 
     def test_boost_and_restore_game_priority_skips_vgc_and_protected(self) -> None:
         platform = object.__new__(WindowsPlatform)
@@ -132,7 +138,63 @@ class TestGamePriorityAndAntiThrottling(unittest.TestCase):
         self.assertEqual(captured_throttle_states, [(PROCESS_POWER_THROTTLING_CLASS, 1, 0x0, 0x0)])
         fake_kernel32.CloseHandle.assert_called_once_with(14242)
 
-    def test_controller_boosts_newly_spawned_game_pid_mid_session(self) -> None:
+    def test_streaming_copilots_get_above_normal_while_valorant_gets_high_priority(self) -> None:
+        platform = object.__new__(WindowsPlatform)
+        priority_calls: dict[int, int] = {}
+        throttle_calls: dict[int, tuple[int, int, int, int]] = {}
+
+        fake_kernel32 = mock.MagicMock()
+        fake_kernel32.OpenProcess.side_effect = lambda access, inherit, pid: 10000 + pid
+
+        def _record_priority(handle: int, prio: int) -> int:
+            priority_calls[handle - 10000] = prio
+            return 1
+
+        def _record_throttle(handle: int, info_class: int, ptr: object, size: int) -> int:
+            state = ctypes.cast(ptr, ctypes.POINTER(PROCESS_POWER_THROTTLING_STATE)).contents
+            throttle_calls[handle - 10000] = (info_class, state.Version, state.ControlMask, state.StateMask)
+            return 1
+
+        fake_kernel32.SetPriorityClass.side_effect = _record_priority
+        fake_kernel32.SetProcessInformation.side_effect = _record_throttle
+        fake_windll = SimpleNamespace(kernel32=fake_kernel32)
+
+        game_procs = [ProcessInfo(pid=9001, name="VALORANT-Win64-Shipping.exe")]
+        stream_procs = [
+            ProcessInfo(pid=9002, name="obs64.exe"),
+            ProcessInfo(pid=9003, name="TikTok LIVE Studio.exe"),
+        ]
+
+        with mock.patch.object(win_mod.ctypes, "windll", fake_windll, create=True):
+            boosted_games = platform.boost_game_processes(game_procs)
+            boosted_stream = platform.boost_streaming_processes(stream_procs)
+
+        self.assertEqual(boosted_games, [9001])
+        self.assertEqual(boosted_stream, [9002, 9003])
+
+        # Valorant -> HIGH (0x80), OBS & TikTok LIVE Studio -> ABOVE_NORMAL (0x8000)
+        self.assertEqual(priority_calls[9001], HIGH_PRIORITY_CLASS)
+        self.assertEqual(priority_calls[9002], ABOVE_NORMAL_PRIORITY_CLASS)
+        self.assertEqual(priority_calls[9003], ABOVE_NORMAL_PRIORITY_CLASS)
+        self.assertEqual(HIGH_PRIORITY_CLASS, 0x00000080)
+        self.assertEqual(ABOVE_NORMAL_PRIORITY_CLASS, 0x00008000)
+
+        # All three have EcoQoS throttling disabled (ControlMask=0x1, StateMask=0x0)
+        for pid in (9001, 9002, 9003):
+            self.assertEqual(throttle_calls[pid], (PROCESS_POWER_THROTTLING_CLASS, 1, 0x1, 0x0))
+
+        # Revert restores NORMAL priority and clears throttling on both game & streaming PIDs
+        priority_calls.clear()
+        throttle_calls.clear()
+        with mock.patch.object(win_mod.ctypes, "windll", fake_windll, create=True):
+            restored = platform.restore_game_processes([9001, 9002, 9003])
+
+        self.assertEqual(restored, [9001, 9002, 9003])
+        for pid in (9001, 9002, 9003):
+            self.assertEqual(priority_calls[pid], NORMAL_PRIORITY_CLASS)
+            self.assertEqual(throttle_calls[pid], (PROCESS_POWER_THROTTLING_CLASS, 1, 0x0, 0x0))
+
+    def test_controller_boosts_game_and_streaming_pids_including_mid_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(
                 exit_grace_seconds=0.0,
@@ -145,31 +207,38 @@ class TestGamePriorityAndAntiThrottling(unittest.TestCase):
                 close_apps=[],
             )
             val_proc = ProcessInfo(pid=1111, name="VALORANT-Win64-Shipping.exe")
+            obs_proc = ProcessInfo(pid=3333, name="obs64.exe")
+            tiktok_proc = ProcessInfo(pid=4444, name="TikTok LIVE Studio.exe")
             cs2_proc = ProcessInfo(pid=2222, name="cs2.exe")
-            plat = DryRunPlatform(processes=[val_proc])
+
+            plat = DryRunPlatform(processes=[val_proc, obs_proc])
             store = StateStore(cfg.state_file)
             ctrl = GameModeController(cfg, plat, store, sleeper=lambda _: None)
 
             ctrl.poll_once(now=0.0)
             self.assertEqual(plat.boosted_pids, {1111})
+            self.assertEqual(plat.boosted_streaming_pids, {3333})
 
-            # Second watched game launches while session is already active -> also boosted!
-            plat.set_processes([val_proc, cs2_proc])
+            # Second game + TikTok LIVE Studio launch mid-session -> both boosted!
+            plat.set_processes([val_proc, obs_proc, cs2_proc, tiktok_proc])
             ctrl.poll_once(now=2.0)
             self.assertEqual(plat.boosted_pids, {1111, 2222})
+            self.assertEqual(plat.boosted_streaming_pids, {3333, 4444})
             persisted = store.load()
             assert persisted is not None
             self.assertEqual(persisted.boosted_game_pids, [1111, 2222])
+            self.assertEqual(persisted.boosted_streaming_pids, [3333, 4444])
 
-            # Manual revert while games still running restores both PIDs
+            # Manual revert while all apps still running restores all PIDs
             ctrl.revert(delay_relaunch=False)
             self.assertEqual(plat.boosted_pids, set())
-            self.assertIn("priority:restore:1111", plat.action_log)
-            self.assertIn("priority:restore:2222", plat.action_log)
+            self.assertEqual(plat.boosted_streaming_pids, set())
+            for pid in (1111, 2222, 3333, 4444):
+                self.assertIn(f"priority:restore:{pid}", plat.action_log)
 
 
 class TestPauseResumeBackgroundUtilities(unittest.TestCase):
-    """Test #2: Wallpaper Engine & OneDrive pause/resume with CREATE_NO_WINDOW + crash recovery."""
+    """Wallpaper Engine & OneDrive pause/resume with CREATE_NO_WINDOW + crash recovery."""
 
     def test_wallpaper_engine_and_onedrive_pause_resume_use_create_no_window(self) -> None:
         platform = object.__new__(WindowsPlatform)
@@ -248,15 +317,18 @@ class TestPauseResumeBackgroundUtilities(unittest.TestCase):
             self.assertIsNone(store.load())
 
 
-class TestGameDVRRegistrySnapshotRestore(unittest.TestCase):
-    """Test #3: GameBar / GameDVR / GameConfigStore HKCU snapshot & exact restore (incl. delete)."""
+class TestGameDVRAndDWMTransparencyRegistry(unittest.TestCase):
+    """GameBar / GameDVR / GameConfigStore / DWM EnableTransparency snapshot, restore & crash recovery."""
 
-    def test_game_dvr_registry_snapshots_restores_and_deletes_previously_absent_values(self) -> None:
+    def test_registry_snapshots_restores_and_deletes_previously_absent_values(self) -> None:
         fake_reg = _FakeWinReg(
             initial={
                 (r"Software\Microsoft\GameBar", "AutoGameModeEnabled"): 0,
                 (r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"): 1,
-                # Note: System\GameConfigStore\HistoricalCaptureEnabled intentionally absent!
+                (r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency"): 1,
+                # Intentionally absent prior to activation:
+                # - Software\Microsoft\GameBar\UseNexusForGameBarEnabled
+                # - System\GameConfigStore\HistoricalCaptureEnabled
             }
         )
         platform = object.__new__(WindowsPlatform)
@@ -264,8 +336,9 @@ class TestGameDVRRegistrySnapshotRestore(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"winreg": fake_reg}):
             snapshots = platform.configure_game_dvr()
 
-            # Verify target game-mode values written
+            # Verify all 5 target game-mode values written
             self.assertEqual(fake_reg.store[(r"Software\Microsoft\GameBar", "AutoGameModeEnabled")], 1)
+            self.assertEqual(fake_reg.store[(r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled")], 0)
             self.assertEqual(
                 fake_reg.store[(r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled")],
                 0,
@@ -274,12 +347,21 @@ class TestGameDVRRegistrySnapshotRestore(unittest.TestCase):
                 fake_reg.store[(r"System\GameConfigStore", "HistoricalCaptureEnabled")],
                 0,
             )
+            self.assertEqual(
+                fake_reg.store[
+                    (r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency")
+                ],
+                0,
+            )
 
             # Verify snapshots recorded existence & original values accurately
             self.assertEqual(
                 snapshots,
                 [
                     RegistryValueSnapshot(r"Software\Microsoft\GameBar", "AutoGameModeEnabled", True, 0),
+                    RegistryValueSnapshot(
+                        r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled", False, None
+                    ),
                     RegistryValueSnapshot(
                         r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
                         "AppCaptureEnabled",
@@ -292,10 +374,16 @@ class TestGameDVRRegistrySnapshotRestore(unittest.TestCase):
                         False,
                         None,
                     ),
+                    RegistryValueSnapshot(
+                        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                        "EnableTransparency",
+                        True,
+                        1,
+                    ),
                 ],
             )
 
-            # Restore and confirm original values restored AND absent value deleted!
+            # Restore and confirm original values restored AND absent values deleted!
             ok = platform.restore_game_dvr(snapshots)
             self.assertTrue(ok)
             self.assertEqual(fake_reg.store[(r"Software\Microsoft\GameBar", "AutoGameModeEnabled")], 0)
@@ -303,16 +391,65 @@ class TestGameDVRRegistrySnapshotRestore(unittest.TestCase):
                 fake_reg.store[(r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled")],
                 1,
             )
-            self.assertNotIn(
-                (r"System\GameConfigStore", "HistoricalCaptureEnabled"),
-                fake_reg.store,
+            self.assertEqual(
+                fake_reg.store[
+                    (r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency")
+                ],
+                1,
             )
+            self.assertNotIn((r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled"), fake_reg.store)
+            self.assertNotIn((r"System\GameConfigStore", "HistoricalCaptureEnabled"), fake_reg.store)
+
+    def test_transparency_and_gamebar_overlay_survive_crash_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            store = StateStore(state_path)
+
+            # Simulate crashed session where EnableTransparency & UseNexusForGameBarEnabled were set to 0
+            plat = DryRunPlatform(
+                processes=[],
+                initial_game_dvr_registry={
+                    (r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency"): 0,
+                    (r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled"): 0,
+                },
+            )
+            store.save(
+                SessionSnapshot(
+                    active=True,
+                    triggered_by="Valorant (VALORANT-Win64-Shipping.exe)",
+                    previous_game_dvr=[
+                        RegistryValueSnapshot(
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                            "EnableTransparency",
+                            True,
+                            1,
+                        ),
+                        RegistryValueSnapshot(
+                            r"Software\Microsoft\GameBar",
+                            "UseNexusForGameBarEnabled",
+                            False,
+                            None,
+                        ),
+                    ],
+                )
+            )
+            cfg = AppConfig(state_file=str(state_path))
+            ctrl = GameModeController(cfg, plat, store, sleeper=lambda _: None)
+
+            self.assertTrue(ctrl.recover_if_needed())
+            self.assertEqual(
+                plat.game_dvr_registry[
+                    (r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency")
+                ],
+                1,
+            )
+            self.assertNotIn((r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled"), plat.game_dvr_registry)
 
 
-class TestWorkingSetRamTrim(unittest.TestCase):
-    """Test #4: EmptyWorkingSet trims user background apps and skips game + protected/anti-cheat PIDs."""
+class TestWorkingSetRamTrimAndStreamingProtection(unittest.TestCase):
+    """EmptyWorkingSet & auto_close_heavy skip Discord, OBS, TikTok LIVE Studio, games & system procs."""
 
-    def test_empty_working_set_skips_games_and_protected_processes(self) -> None:
+    def test_empty_working_set_skips_games_protected_and_streaming_voice_apps(self) -> None:
         platform = object.__new__(WindowsPlatform)
         opened_pids: list[int] = []
         trimmed_handles: list[int] = []
@@ -323,9 +460,8 @@ class TestWorkingSetRamTrim(unittest.TestCase):
             self.assertEqual(access, PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)
             self.assertFalse(inherit)
             opened_pids.append(pid)
-            # Simulate AccessDenied (NULL handle) for elevated pid 600
             if pid == 600:
-                return 0
+                return 0  # AccessDenied
             return 20000 + pid
 
         fake_kernel32.OpenProcess.side_effect = _fake_open
@@ -340,7 +476,10 @@ class TestWorkingSetRamTrim(unittest.TestCase):
             ProcessInfo(pid=202, name="explorer.exe"),                  # Windows shell -> SKIP
             ProcessInfo(pid=203, name="SmartDownloads.exe"),            # protected tray util -> SKIP
             ProcessInfo(pid=204, name="AudioProfileSwitcher.exe"),      # protected tray util -> SKIP
-            ProcessInfo(pid=500, name="Discord.exe"),                   # user background app -> TRIM
+            ProcessInfo(pid=300, name="Discord.exe"),                   # voice app -> SKIP
+            ProcessInfo(pid=301, name="obs64.exe"),                     # streaming app -> SKIP
+            ProcessInfo(pid=302, name="TikTok LIVE Studio.exe"),        # streaming app -> SKIP
+            ProcessInfo(pid=500, name="CalculatorApp.exe"),             # user background app -> TRIM
             ProcessInfo(pid=501, name="Notepad.exe"),                   # user background app -> TRIM
             ProcessInfo(pid=600, name="ElevatedTool.exe"),              # AccessDenied -> ignore gracefully
         ]
@@ -355,8 +494,65 @@ class TestWorkingSetRamTrim(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertEqual(opened_pids, [500, 501, 600])
         self.assertEqual(trimmed_handles, [20500, 20501])
-        # CloseHandle called for both valid handles (not for NULL handle 0)
         self.assertEqual(fake_kernel32.CloseHandle.call_count, 2)
+
+    def test_discord_obs_tiktok_protected_from_close_apps_auto_close_heavy_and_ram_trim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(
+                exit_grace_seconds=0.0,
+                relaunch_delay_seconds=0.0,
+                state_file=str(Path(tmp) / "state.json"),
+                games=[GameEntry(name="Valorant", processes=["VALORANT-Win64-Shipping.exe"])],
+                # Even if accidentally listed in close_apps or exceeding heavy RAM threshold,
+                # streaming_apps & voice_apps MUST stay protected!
+                close_apps=[
+                    BackgroundAppRule(process="Discord.exe", relaunch=True),
+                    BackgroundAppRule(process="obs64.exe", relaunch=True),
+                    BackgroundAppRule(process="chrome.exe", relaunch=True),
+                ],
+                auto_close_heavy=AutoCloseHeavyConfig(
+                    enabled=True,
+                    memory_threshold_mb=500.0,
+                    relaunch=True,
+                    safelist=[],
+                ),
+            )
+            procs = [
+                ProcessInfo(pid=10, name="Discord.exe", exe=r"C:\Discord\Discord.exe", memory_mb=1200.0),
+                ProcessInfo(pid=11, name="obs64.exe", exe=r"C:\OBS\obs64.exe", memory_mb=1800.0),
+                ProcessInfo(
+                    pid=12,
+                    name="TikTok LIVE Studio.exe",
+                    exe=r"C:\TikTok\TikTok LIVE Studio.exe",
+                    memory_mb=1600.0,
+                ),
+                ProcessInfo(pid=13, name="chrome.exe", exe=r"C:\Chrome\chrome.exe", memory_mb=900.0),
+                ProcessInfo(pid=14, name="MemoryHog.exe", exe=r"C:\Hog\MemoryHog.exe", memory_mb=1400.0),
+                ProcessInfo(pid=15, name="Notepad.exe", exe=r"C:\Windows\notepad.exe", memory_mb=40.0),
+                ProcessInfo(
+                    pid=99,
+                    name="VALORANT-Win64-Shipping.exe",
+                    exe=r"C:\Riot\VALORANT-Win64-Shipping.exe",
+                    memory_mb=3200.0,
+                ),
+            ]
+            plat = DryRunPlatform(processes=procs)
+            ctrl = GameModeController(cfg, plat, StateStore(cfg.state_file), sleeper=lambda _: None)
+            ctrl.poll_once(now=0.0)
+
+            remaining = {p.name for p in plat.list_processes()}
+            # Discord, OBS, TikTok LIVE Studio stay open; Chrome & MemoryHog closed
+            self.assertIn("Discord.exe", remaining)
+            self.assertIn("obs64.exe", remaining)
+            self.assertIn("TikTok LIVE Studio.exe", remaining)
+            self.assertNotIn("chrome.exe", remaining)
+            self.assertNotIn("MemoryHog.exe", remaining)
+
+            # EmptyWorkingSet only trimmed Notepad (pid 15) — skipped Discord (10), OBS (11), TikTok (12), Valorant (99)
+            self.assertEqual(plat.trimmed_pids, [15])
+            # OBS & TikTok LIVE Studio received streaming boost; Valorant received game boost
+            self.assertEqual(plat.boosted_pids, {99})
+            self.assertEqual(plat.boosted_streaming_pids, {11, 12})
 
 
 if __name__ == "__main__":

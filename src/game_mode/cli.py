@@ -148,6 +148,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(f"  Focus Assist:   Enabled (method: {snap.previous_focus_assist.method_used})")
         if snap.boosted_game_pids:
             print(f"  Boosted PIDs:   {', '.join(str(p) for p in snap.boosted_game_pids)} (HIGH + EcoQoS off)")
+        if snap.boosted_streaming_pids:
+            print(
+                f"  Streaming PIDs: {', '.join(str(p) for p in snap.boosted_streaming_pids)} "
+                "(ABOVE_NORMAL + EcoQoS off)"
+            )
         if snap.paused_utilities:
             print(f"  Paused apps:    {', '.join(u.utility for u in snap.paused_utilities)}")
         if snap.previous_game_dvr:

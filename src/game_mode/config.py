@@ -163,6 +163,19 @@ class BackgroundAppRule:
         return self.process.strip().lower()
 
 
+DEFAULT_STREAMING_APPS: tuple[str, ...] = (
+    "obs64.exe",
+    "obs32.exe",
+    "TikTok LIVE Studio.exe",
+    "MediaSDK_Server.exe",
+)
+
+DEFAULT_VOICE_APPS: tuple[str, ...] = (
+    "Discord.exe",
+    "DiscordPTB.exe",
+    "DiscordCanary.exe",
+)
+
 DEFAULT_HEAVY_SAFELIST: tuple[str, ...] = (
     "Discord.exe",
     "OBS64.exe",
@@ -227,6 +240,8 @@ class AppConfig:
     pause_background_utilities: bool = True
     disable_background_recording: bool = True
     trim_background_ram: bool = True
+    streaming_apps: list[str] = field(default_factory=lambda: list(DEFAULT_STREAMING_APPS))
+    voice_apps: list[str] = field(default_factory=lambda: list(DEFAULT_VOICE_APPS))
     state_file: str = field(default_factory=lambda: str(default_state_path()))
     log_level: str = "INFO"
     log_file: str | None = None
@@ -316,6 +331,12 @@ class AppConfig:
             pause_background_utilities=bool(raw.get("pause_background_utilities", True)),
             disable_background_recording=bool(raw.get("disable_background_recording", True)),
             trim_background_ram=bool(raw.get("trim_background_ram", True)),
+            streaming_apps=[
+                str(s) for s in raw.get("streaming_apps", list(DEFAULT_STREAMING_APPS))
+            ],
+            voice_apps=[
+                str(v) for v in raw.get("voice_apps", list(DEFAULT_VOICE_APPS))
+            ],
             state_file=str(raw.get("state_file") or default_state_path()),
             log_level=str(raw.get("log_level", "INFO")).upper(),
             log_file=raw.get("log_file"),
@@ -341,9 +362,19 @@ class AppConfig:
         cfg.validate()
         return cfg
 
+    def normalized_streaming_apps(self) -> set[str]:
+        return {s.strip().lower() for s in self.streaming_apps if s.strip()}
+
+    def normalized_voice_apps(self) -> set[str]:
+        return {v.strip().lower() for v in self.voice_apps if v.strip()}
+
+    def protected_realtime_apps(self) -> set[str]:
+        """Return normalized names of live streaming & voice apps that must never be closed or trimmed."""
+        return self.normalized_streaming_apps() | self.normalized_voice_apps()
+
     def effective_safelist(self) -> set[str]:
         """Return normalized process names that auto_close_heavy must never touch."""
-        safe = set(PROTECTED_SYSTEM_PROCESSES)
+        safe = set(PROTECTED_SYSTEM_PROCESSES) | self.protected_realtime_apps()
         for item in self.auto_close_heavy.safelist:
             if item.strip():
                 safe.add(item.strip().lower())

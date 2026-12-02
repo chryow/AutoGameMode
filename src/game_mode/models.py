@@ -156,6 +156,7 @@ class SessionSnapshot:
     previous_focus_assist: FocusAssistSnapshot | None = None
     closed_apps: list[ClosedAppRecord] = field(default_factory=list)
     boosted_game_pids: list[int] = field(default_factory=list)
+    boosted_streaming_pids: list[int] = field(default_factory=list)
     paused_utilities: list[PausedUtilityRecord] = field(default_factory=list)
     previous_game_dvr: list[RegistryValueSnapshot] = field(default_factory=list)
     trimmed_process_count: int = 0
@@ -178,6 +179,7 @@ class SessionSnapshot:
             ),
             "closed_apps": [app.to_dict() for app in self.closed_apps],
             "boosted_game_pids": [int(pid) for pid in self.boosted_game_pids],
+            "boosted_streaming_pids": [int(pid) for pid in self.boosted_streaming_pids],
             "paused_utilities": [u.to_dict() for u in self.paused_utilities],
             "previous_game_dvr": [r.to_dict() for r in self.previous_game_dvr],
             "trimmed_process_count": int(self.trimmed_process_count),
@@ -201,6 +203,7 @@ class SessionSnapshot:
             ),
             closed_apps=[ClosedAppRecord.from_dict(a) for a in data.get("closed_apps", [])],
             boosted_game_pids=[int(pid) for pid in data.get("boosted_game_pids", [])],
+            boosted_streaming_pids=[int(pid) for pid in data.get("boosted_streaming_pids", [])],
             paused_utilities=[
                 PausedUtilityRecord.from_dict(u) for u in data.get("paused_utilities", [])
             ],

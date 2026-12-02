@@ -73,6 +73,11 @@ class PlatformBackend(ABC):
         Returns the list of boosted PIDs."""
 
     @abstractmethod
+    def boost_streaming_processes(self, processes: list[ProcessInfo]) -> list[int]:
+        """Raise live streaming co-pilot process priority to ABOVE_NORMAL and disable EcoQoS.
+        Returns the list of boosted PIDs."""
+
+    @abstractmethod
     def restore_game_processes(self, pids: list[int]) -> list[int]:
         """Restore NORMAL priority and clear power throttling on still-running PIDs.
         Returns the list of restored PIDs."""

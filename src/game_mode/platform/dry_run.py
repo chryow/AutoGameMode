@@ -77,6 +77,7 @@ class DryRunPlatform(PlatformBackend):
         self.action_log: list[str] = []
         self.relaunched_records: list[ClosedAppRecord] = []
         self.boosted_pids: set[int] = set()
+        self.boosted_streaming_pids: set[int] = set()
         self.paused_utilities: list[PausedUtilityRecord] = []
         self.resumed_utilities: list[str] = []
         self.game_dvr_registry: dict[tuple[str, str], int] = (
@@ -84,7 +85,9 @@ class DryRunPlatform(PlatformBackend):
             if initial_game_dvr_registry is not None
             else {
                 (r"Software\Microsoft\GameBar", "AutoGameModeEnabled"): 0,
+                (r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled"): 1,
                 (r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"): 1,
+                (r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency"): 1,
             }
         )
         self.trimmed_pids: list[int] = []
@@ -259,11 +262,28 @@ class DryRunPlatform(PlatformBackend):
                 logger.info("[DRY-RUN] Boosted priority & disabled EcoQoS for %s (pid=%d)", proc.name, proc.pid)
         return boosted
 
+    def boost_streaming_processes(self, processes: list[ProcessInfo]) -> list[int]:
+        boosted: list[int] = []
+        for proc in processes:
+            if proc.normalized_name in PROTECTED_SYSTEM_PROCESSES:
+                continue
+            if proc.pid not in self.boosted_streaming_pids:
+                self.boosted_streaming_pids.add(proc.pid)
+                boosted.append(proc.pid)
+                self.action_log.append(f"priority:boost_streaming:{proc.pid}")
+                logger.info(
+                    "[DRY-RUN] Boosted streaming priority (ABOVE_NORMAL) & disabled EcoQoS for %s (pid=%d)",
+                    proc.name,
+                    proc.pid,
+                )
+        return boosted
+
     def restore_game_processes(self, pids: list[int]) -> list[int]:
         running_pids = {p.pid for p in self.list_processes()}
         restored: list[int] = []
         for pid in dict.fromkeys(pids):
             self.boosted_pids.discard(pid)
+            self.boosted_streaming_pids.discard(pid)
             if pid in running_pids:
                 restored.append(pid)
                 self.action_log.append(f"priority:restore:{pid}")
