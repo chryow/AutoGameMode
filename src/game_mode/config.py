@@ -57,6 +57,12 @@ PROTECTED_SYSTEM_PROCESSES: frozenset[str] = frozenset(
         "nvdisplay.container.exe",
         "amdrsserv.exe",
         "radeonsoftware.exe",
+        "intelgraphicssoftware.exe",
+        "arccontrol.exe",
+        "arccontrolassist.exe",
+        "oneapp.igcc.winservice.exe",
+        "igfxem.exe",
+        "igfxtray.exe",
         # Anti-cheat and game runtimes (e.g. Riot Vanguard, EasyAntiCheat, BattlEye, Steam)
         "vgc.exe",
         "vgtray.exe",
@@ -140,6 +146,7 @@ class GameEntry:
 
     name: str
     processes: list[str]
+    enabled: bool = True
     power_plan: str | None = None
     extra_close_apps: list[str] = field(default_factory=list)
     keep_apps: list[str] = field(default_factory=list)
@@ -199,15 +206,43 @@ def default_games() -> list[GameEntry]:
         GameEntry(
             name="Valorant",
             processes=["VALORANT-Win64-Shipping.exe"],
+            enabled=True,
             keep_apps=["Discord.exe", *base_keep],
         ),
-        GameEntry(name="Counter-Strike 2", processes=["cs2.exe"], keep_apps=list(base_keep)),
-        GameEntry(name="League of Legends", processes=["League of Legends.exe"], keep_apps=list(base_keep)),
-        GameEntry(name="Apex Legends", processes=["r5apex.exe", "r5apex_dx12.exe"], keep_apps=list(base_keep)),
-        GameEntry(name="Overwatch 2", processes=["Overwatch.exe"], keep_apps=list(base_keep)),
+        GameEntry(
+            name="Apex Legends",
+            processes=["r5apex.exe", "r5apex_dx12.exe"],
+            enabled=True,
+            keep_apps=["Discord.exe", *base_keep],
+        ),
+        GameEntry(
+            name="KovaaK's",
+            processes=["FPSAimTrainer-Win64-Shipping.exe"],
+            enabled=True,
+            keep_apps=["Discord.exe", *base_keep],
+        ),
+        GameEntry(
+            name="Counter-Strike 2",
+            processes=["cs2.exe"],
+            enabled=False,
+            keep_apps=list(base_keep),
+        ),
+        GameEntry(
+            name="League of Legends",
+            processes=["League of Legends.exe"],
+            enabled=False,
+            keep_apps=list(base_keep),
+        ),
+        GameEntry(
+            name="Overwatch 2",
+            processes=["Overwatch.exe"],
+            enabled=False,
+            keep_apps=list(base_keep),
+        ),
         GameEntry(
             name="Fortnite",
             processes=["FortniteClient-Win64-Shipping.exe"],
+            enabled=False,
             keep_apps=list(base_keep),
         ),
     ]
@@ -298,6 +333,7 @@ class AppConfig:
                 GameEntry(
                     name=str(g["name"]),
                     processes=[str(p) for p in g.get("processes", [])],
+                    enabled=bool(g.get("enabled", True)),
                     power_plan=g.get("power_plan"),
                     extra_close_apps=[str(a) for a in g.get("extra_close_apps", [])],
                     keep_apps=[str(a) for a in g.get("keep_apps", [])],

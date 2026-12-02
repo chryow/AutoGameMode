@@ -63,6 +63,7 @@ def _cmd_list_games(args: argparse.Namespace) -> int:
     print(f"Configured games ({len(cfg.games)}) [config: {cfg_path}]:")
     for game in cfg.games:
         procs = ", ".join(game.processes)
+        state_tag = "ON" if game.enabled else "OFF"
         extras = []
         if game.power_plan:
             extras.append(f"power={game.power_plan}")
@@ -71,7 +72,7 @@ def _cmd_list_games(args: argparse.Namespace) -> int:
         if game.extra_close_apps:
             extras.append(f"extra_close={','.join(game.extra_close_apps)}")
         suffix = f" ({'; '.join(extras)})" if extras else ""
-        print(f"  - {game.name}: {procs}{suffix}")
+        print(f"  - [{state_tag}] {game.name}: {procs}{suffix}")
     return 0
 
 

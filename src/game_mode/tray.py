@@ -13,6 +13,7 @@ from typing import Any
 
 from game_mode.config import load_config
 from game_mode.models import SessionSnapshot, SwitcherState
+from game_mode.startup import is_startup_enabled, set_startup_enabled
 from game_mode.watcher import GameModeController
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ def _create_icon_image(state: SwitcherState) -> Any:
     draw = ImageDraw.Draw(img)
     # Outer rounded badge
     draw.ellipse((4, 4, 60, 60), fill=bg_color)
-    # Inner gamepad/bolt emblem (simple diamond/controller silhouette)
+    # Inner gamepad/bolt emblem
     draw.polygon([(34, 14), (20, 35), (31, 35), (28, 50), (44, 29), (33, 29)], fill=fg_color)
     return img
 
@@ -97,10 +98,50 @@ def run_tray_app(controller: GameModeController, config_path: Path | None) -> No
         else:
             controller.pause()
 
-    def _reload_cfg(_icon: Any, _item: Any) -> None:
+    def _toggle_startup(icon: Any, _item: Any) -> None:
+        set_startup_enabled(not is_startup_enabled(), config_path=config_path)
+        try:
+            icon.update_menu()
+        except Exception as exc:
+            logger.debug("Tray menu refresh after startup toggle failed: %s", exc)
+
+    def _make_game_toggle_handler(name: str) -> Any:
+        def _handler(icon: Any, _item: Any) -> None:
+            controller.toggle_game_enabled(name, persist_path=config_path)
+            try:
+                icon.update_menu()
+            except Exception as exc:
+                logger.debug("Tray menu refresh after game toggle failed: %s", exc)
+
+        return _handler
+
+    def _make_game_checked(name: str) -> Any:
+        def _checked(_item: Any) -> bool:
+            for g in controller.config.games:
+                if g.name == name:
+                    return g.enabled
+            return False
+
+        return _checked
+
+    def _build_games_submenu() -> Any:
+        items = [
+            pystray.MenuItem(
+                game.name,
+                _make_game_toggle_handler(game.name),
+                checked=_make_game_checked(game.name),
+            )
+            for game in controller.config.games
+        ]
+        if not items:
+            items = [pystray.MenuItem("(No games configured)", lambda _i, _m: None, enabled=False)]
+        return items
+
+    def _reload_cfg(icon: Any, _item: Any) -> None:
         try:
             cfg = load_config(config_path)
             controller.reload_config(cfg)
+            icon.update_menu()
         except Exception as exc:
             logger.error("Failed to reload config: %s", exc)
 
@@ -138,9 +179,20 @@ def run_tray_app(controller: GameModeController, config_path: Path | None) -> No
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(_toggle_label, _toggle_manual),
         pystray.MenuItem(_pause_label, _toggle_pause),
+        pystray.MenuItem("Watched Games", pystray.Menu(_build_games_submenu)),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Start with Windows",
+            _toggle_startup,
+            checked=lambda _item: is_startup_enabled(),
+            enabled=sys.platform == "win32",
+        ),
         pystray.MenuItem("Reload Config", _reload_cfg),
-        pystray.MenuItem("Open Config File", _open_cfg, enabled=lambda _i: config_path is not None and config_path.exists()),
+        pystray.MenuItem(
+            "Open Config File",
+            _open_cfg,
+            enabled=lambda _i: config_path is not None and config_path.exists(),
+        ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Revert & Quit", _quit),
     )

@@ -184,6 +184,8 @@ class GameModeController:
         seen_pids: set[int] = set()
 
         for game in self.config.games:
+            if not game.enabled:
+                continue
             hits = [p for p in game.processes if p.strip().lower() in by_norm]
             if hits:
                 matched_games.append(game)
@@ -587,6 +589,32 @@ class GameModeController:
                 len(new_config.games),
                 len(new_config.close_apps),
             )
+
+    def toggle_game_enabled(self, game_name: str, *, persist_path: Path | None = None) -> bool | None:
+        """Toggle a configured game's `enabled` state and persist config.json if available.
+
+        Returns the new enabled boolean, or None if the game name was not found.
+        """
+        from game_mode.config import save_config
+
+        with self._lock:
+            target = next(
+                (g for g in self.config.games if g.name.strip().lower() == game_name.strip().lower()),
+                None,
+            )
+            if target is None:
+                return None
+            target.enabled = not target.enabled
+            new_val = target.enabled
+            target_path = persist_path or self._config_path
+            if target_path is not None:
+                try:
+                    save_config(self.config, target_path)
+                    self._config_sig = self._read_config_signature()
+                except Exception as exc:
+                    logger.error("[ERROR] Failed to persist game toggle to %s: %s", target_path, exc)
+            logger.info("[INFO] Watched game '%s' %s.", target.name, "enabled" if new_val else "disabled")
+            return new_val
 
     def poll_once(self, now: float | None = None) -> SwitcherState:
         """Execute a single watcher tick (including live config reload check) and return state."""
