@@ -18,7 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 tray = [
     "pystray>=0.19.5",
-    "Pillow>=10.0.0",
+    "Pillow>=13.0.0",
 ]
 dev = [
     "pytest>=8.0.0",

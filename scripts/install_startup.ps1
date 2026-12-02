@@ -7,6 +7,7 @@
 #>
 [CmdletBinding()]
 param(
+    [ValidatePattern('^[A-Za-z0-9_.-]+$')]
     [string]$TaskName = "AutoGameModeSwitcher",
     [string]$ConfigPath = "",
     [switch]$UseTray = $true,
@@ -28,16 +29,31 @@ if (-not $PythonExe) {
     }
 }
 
+if ($PythonExe -match '["`\r\n]') {
+    throw "PythonExe contains disallowed characters."
+}
+$resolvedPython = (Resolve-Path -LiteralPath $PythonExe).Path
+if (-not (Test-Path -LiteralPath $resolvedPython -PathType Leaf) -or ($resolvedPython -notmatch '\.exe$')) {
+    throw "PythonExe must point to an existing .exe file: $resolvedPython"
+}
+
 $argList = @("-m", "game_mode", "run")
 if ($UseTray) {
     $argList += "--tray"
 }
 if ($ConfigPath) {
-    $argList += @("--config", "`"$ConfigPath`"")
+    if ($ConfigPath -match '["`\r\n]') {
+        throw "ConfigPath contains disallowed characters."
+    }
+    $resolvedConfig = [System.IO.Path]::GetFullPath($ConfigPath)
+    if ($resolvedConfig -match '["`\r\n]') {
+        throw "Resolved ConfigPath contains disallowed characters."
+    }
+    $argList += @("--config", "`"$resolvedConfig`"")
 }
 $arguments = $argList -join " "
 
-$action = New-ScheduledTaskAction -Execute $PythonExe -Argument $arguments
+$action = New-ScheduledTaskAction -Execute $resolvedPython -Argument $arguments
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -54,5 +70,5 @@ Register-ScheduledTask `
     -Description "Watches for configured games, switches Windows to High Performance + Focus Assist, closes heavy apps, and reverts on exit." `
     -Force | Out-Null
 
-Write-Host "Installed scheduled task '$TaskName' ($PythonExe $arguments)." -ForegroundColor Green
+Write-Host "Installed scheduled task '$TaskName' ($resolvedPython $arguments)." -ForegroundColor Green
 Write-Host "Start it immediately with: Start-ScheduledTask -TaskName '$TaskName'"

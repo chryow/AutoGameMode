@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -274,6 +273,10 @@ class AppConfig:
                 raise ValueError("Every game entry must have a non-empty name")
             if not any(p.strip() for p in game.processes):
                 raise ValueError(f"Game {game.name!r} must specify at least one process name")
+        if "\x00" in self.state_file:
+            raise ValueError("state_file must not contain null bytes")
+        if self.log_file is not None and "\x00" in self.log_file:
+            raise ValueError("log_file must not contain null bytes")
         for app in self.close_apps:
             if not app.process.strip():
                 raise ValueError("Every close_apps rule must specify a process name")
@@ -397,11 +400,17 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
 
 def save_config(config: AppConfig, path: str | Path | None = None) -> Path:
-    """Write AppConfig to JSON atomically."""
+    """Write AppConfig to JSON atomically with symlink protection."""
     config.validate()
     target = Path(path) if path is not None else default_config_path()
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked config file: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".tmp")
+    if tmp.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked temporary config file: {tmp}")
     tmp.write_text(json.dumps(config.to_dict(), indent=2) + "\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(tmp, 0o600)
     os.replace(tmp, target)
     return target

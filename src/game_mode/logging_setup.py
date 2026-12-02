@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 import traceback
@@ -42,10 +43,14 @@ def append_crash_report(
 
     with _crash_log_lock:
         try:
+            if target.is_symlink():
+                return target
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("a", encoding="utf-8") as fh:
                 fh.write(entry)
                 fh.flush()
+            if os.name == "posix":
+                os.chmod(target, 0o600)
         except OSError:
             pass
     return target
@@ -111,17 +116,19 @@ def configure_logging(
     if enable_console and sys.stdout is not None:
         handlers.append(logging.StreamHandler(sys.stdout))
 
-    resolved_log: Path | None = Path(log_file) if log_file else default_log_path()
+    candidate_log = Path(log_file) if log_file else default_log_path()
+    resolved_log: Path | None = None
     try:
-        assert resolved_log is not None
-        resolved_log.parent.mkdir(parents=True, exist_ok=True)
-        rotating = RotatingFileHandler(
-            str(resolved_log),
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding="utf-8",
-        )
-        handlers.append(rotating)
+        if not candidate_log.is_symlink():
+            candidate_log.parent.mkdir(parents=True, exist_ok=True)
+            rotating = RotatingFileHandler(
+                str(candidate_log),
+                maxBytes=max_bytes,
+                backupCount=backup_count,
+                encoding="utf-8",
+            )
+            handlers.append(rotating)
+            resolved_log = candidate_log
     except OSError:
         resolved_log = None
 

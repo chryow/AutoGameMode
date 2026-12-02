@@ -2,8 +2,8 @@
 
 Double-clicking the compiled executable with no arguments automatically initializes
 `config.json` if missing, installs global crash logging (`crash.log`) and rotating
-transition logging (`gamemode.log`), enforces the single-instance Windows mutex,
-and launches `run --tray` silently.
+transition logging (`gamemode.log`), hardens the Windows DLL search path, enforces
+the single-instance Windows mutex, and launches `run --tray` silently.
 
 Passing CLI arguments (e.g., `AutoGameMode-win-x64.exe status`) delegates directly
 to the full CLI.
@@ -25,19 +25,23 @@ from game_mode.paths import (
     default_state_path,
     is_frozen,
 )
+from game_mode.platform.windows import harden_dll_search_path
+
+logger = logging.getLogger(__name__)
 
 # Help PyInstaller discover the tray module and Windows backend statically
 try:
     import game_mode.tray  # noqa: F401
-except Exception:
-    pass
-
-logger = logging.getLogger(__name__)
+except Exception as exc:
+    logger.debug("Optional tray module import skipped at module load: %s", exc)
 
 
 def launch(argv: Sequence[str] | None = None) -> int:
     """Entry point for frozen `.exe` and direct launcher invocation."""
     args = list(sys.argv[1:] if argv is None else argv)
+
+    # Restrict Windows DLL search path before loading non-KnownDLLs
+    harden_dll_search_path()
 
     # Always install global crash hooks first so early startup failures hit crash.log
     install_crash_hooks(default_crash_log_path())

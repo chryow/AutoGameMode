@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -20,8 +21,8 @@ logger = logging.getLogger(__name__)
 if sys.platform == "win32":
     try:
         import pystray._win32  # noqa: F401
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Optional pystray._win32 static hint skipped: %s", exc)
 
 
 def _create_icon_image(state: SwitcherState) -> Any:
@@ -106,10 +107,16 @@ def run_tray_app(controller: GameModeController, config_path: Path | None) -> No
     def _open_cfg(_icon: Any, _item: Any) -> None:
         if config_path is None or not config_path.exists():
             return
+        if config_path.is_symlink() or not config_path.is_file() or config_path.suffix.lower() != ".json":
+            logger.warning("[ERROR] Refusing to open unsafe config path: %s", config_path)
+            return
+        resolved = str(config_path.resolve())
         if sys.platform == "win32":
-            os.startfile(str(config_path))  # type: ignore[attr-defined]
+            os.startfile(resolved)  # type: ignore[attr-defined]  # noqa: S606
         else:
-            subprocess.Popen(["xdg-open", str(config_path)])
+            opener = shutil.which("xdg-open")
+            if opener:
+                subprocess.Popen([opener, resolved])  # noqa: S603
 
     def _quit(icon: Any, _item: Any) -> None:
         stop_event.set()

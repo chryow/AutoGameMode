@@ -59,8 +59,8 @@ class SingleInstanceGuard:
         if self._handle and sys.platform == "win32":
             try:
                 ctypes.windll.kernel32.CloseHandle(self._handle)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("CloseHandle failed while releasing mutex: %s", exc)
         self._handle = None
         self.acquired = False
 

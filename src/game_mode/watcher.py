@@ -651,7 +651,8 @@ class GameModeController:
                     self._boost_new_active_procs_locked(matched_game_procs, processes)
                     return self._state
 
-                assert self._exit_detected_at is not None
+                if self._exit_detected_at is None:
+                    self._exit_detected_at = current_time
                 elapsed = current_time - self._exit_detected_at
                 if elapsed >= self.config.exit_grace_seconds:
                     logger.info("[EXIT] Grace period elapsed (%.1fs); starting revert.", elapsed)

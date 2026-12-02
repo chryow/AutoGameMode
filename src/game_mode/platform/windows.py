@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import ntpath
 import os
 import re
 import subprocess
@@ -63,6 +64,14 @@ UTILITY_RESUME_ARGS: dict[str, tuple[str, ...]] = {
     "wallpaper_engine": ("-control", "play"),
     "onedrive": ("/resume",),
 }
+
+UTILITY_ALLOWED_EXES: dict[str, frozenset[str]] = {
+    "wallpaper_engine": frozenset({"wallpaper32.exe", "wallpaper64.exe"}),
+    "onedrive": frozenset({"onedrive.exe"}),
+}
+
+LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 # HKCU Game Mode / Game DVR / Game Bar / DWM Transparency DWORD targets:
 # (subkey, value_name, desired_game_mode_value)
@@ -231,6 +240,76 @@ def _subprocess_creation_flags() -> int:
     return 0
 
 
+def harden_dll_search_path() -> bool:
+    """Restrict Windows DLL search path to System32 to mitigate DLL sideloading (CWE-427)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.kernel32.SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32))
+    except Exception as exc:
+        logger.debug("SetDefaultDllDirectories unavailable or failed: %s", exc)
+        return False
+
+
+def _resolve_powercfg_exe() -> str:
+    """Resolve powercfg.exe via SystemRoot\\System32 to prevent CWD binary planting (CWE-426)."""
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return ntpath.join(system_root, "System32", "powercfg.exe")
+
+
+def validate_safe_executable_path(
+    exe_path: str | None,
+    *,
+    expected_names: set[str] | frozenset[str] | None = None,
+    require_exists: bool | None = None,
+) -> str | None:
+    """Validate that an executable path is a safe, local, absolute binary before execution.
+
+    Blocks relative paths, UNC/network shares, null bytes/newlines, non-.exe scripts on
+    Windows, symlink targets, and basename mismatches against tampered `state.json` records.
+    """
+    if not exe_path or not isinstance(exe_path, str):
+        return None
+    cleaned = exe_path.strip()
+    if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        return None
+    # Reject UNC / network / extended device paths
+    if cleaned.startswith(("\\\\", "//")):
+        return None
+
+    is_win_path = bool(WIN_DRIVE_PATH_RE.match(cleaned))
+    if sys.platform == "win32":
+        if not is_win_path:
+            return None
+        basename = ntpath.basename(cleaned).lower()
+        if not basename.endswith(".exe"):
+            return None
+    else:
+        if is_win_path:
+            basename = ntpath.basename(cleaned).lower()
+            if not basename.endswith(".exe"):
+                return None
+        elif os.path.isabs(cleaned):
+            basename = os.path.basename(cleaned).lower()
+        else:
+            return None
+
+    if not basename:
+        return None
+
+    if expected_names is not None:
+        allowed = {n.strip().lower() for n in expected_names if n.strip()}
+        if basename not in allowed:
+            return None
+
+    check_fs = (os.name == "nt") if require_exists is None else require_exists
+    if check_fs:
+        if os.path.islink(cleaned) or not os.path.isfile(cleaned):
+            return None
+
+    return cleaned
+
+
 class WindowsPlatform(PlatformBackend):
     """Concrete Windows 10/11 implementation using powercfg, ntdll WNF, winreg, and psutil."""
 
@@ -239,6 +318,7 @@ class WindowsPlatform(PlatformBackend):
             raise RuntimeError(
                 "WindowsPlatform can only run on Windows. Use --dry-run or `simulate` on non-Windows OS."
             )
+        harden_dll_search_path()
         try:
             import psutil  # noqa: F401
         except ImportError as exc:
@@ -250,11 +330,13 @@ class WindowsPlatform(PlatformBackend):
     # Power Plan Management (powercfg)
     # ------------------------------------------------------------------
     def _run_powercfg(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["powercfg", *args],
+        powercfg_exe = _resolve_powercfg_exe()
+        return subprocess.run(  # noqa: S603
+            [powercfg_exe, *args],
             capture_output=True,
             text=True,
             check=False,
+            timeout=15,
             creationflags=_subprocess_creation_flags(),
         )
 
@@ -282,6 +364,9 @@ class WindowsPlatform(PlatformBackend):
 
         create_if_missing = power_config.create_if_missing if power_config else True
         if matched is None and duplicate_guid and create_if_missing:
+            if not GUID_RE.fullmatch(duplicate_guid):
+                logger.error("[ERROR] Refusing invalid power scheme GUID: %r", duplicate_guid)
+                return None
             logger.info(
                 "Power plan %r not listed; attempting `powercfg /duplicatescheme %s`.",
                 target,
@@ -297,7 +382,7 @@ class WindowsPlatform(PlatformBackend):
                     dup.stderr.strip() or dup.stdout.strip(),
                 )
 
-        if matched is None:
+        if matched is None or not GUID_RE.fullmatch(matched.guid):
             logger.error(
                 "Power plan %r could not be found among available plans: %s",
                 target,
@@ -319,6 +404,9 @@ class WindowsPlatform(PlatformBackend):
         return matched
 
     def restore_power_plan(self, plan: PowerPlanInfo) -> bool:
+        if not GUID_RE.fullmatch(plan.guid):
+            logger.error("[ERROR] Refusing to restore invalid power plan GUID: %r", plan.guid)
+            return False
         res = self._run_powercfg(["/setactive", plan.guid])
         if res.returncode != 0:
             logger.error(
@@ -436,7 +524,8 @@ class WindowsPlatform(PlatformBackend):
                     except FileNotFoundError:
                         pass
                 else:
-                    assert value is not None
+                    if value is None:
+                        return False
                     winreg.SetValueEx(key, TOASTS_ENABLED_VALUE, 0, winreg.REG_DWORD, int(value))
             self._broadcast_setting_change()
             return True
@@ -459,8 +548,8 @@ class WindowsPlatform(PlatformBackend):
                 1000,
                 ctypes.byref(result),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("WM_SETTINGCHANGE broadcast (%s) skipped/failed: %s", area, exc)
 
     def enable_focus_assist(self, config: FocusAssistConfig) -> FocusAssistSnapshot:
         wnf_quiet = self._query_wnf_dword(WNF_SHEL_QUIET_MOMENT_SHELL_MODE_CHANGED)
@@ -646,10 +735,27 @@ class WindowsPlatform(PlatformBackend):
         if not record.relaunch:
             return False
 
-        cmd = list(record.cmdline) if record.cmdline else ([record.exe] if record.exe else [])
-        if not cmd:
+        raw_cmd = list(record.cmdline) if record.cmdline else ([record.exe] if record.exe else [])
+        if not raw_cmd:
             logger.warning("No executable path recorded to relaunch %s", record.name)
             return False
+
+        expected = {record.name.strip().lower()} if record.name.strip() else None
+        safe_exe = validate_safe_executable_path(raw_cmd[0], expected_names=expected)
+        if safe_exe is None:
+            logger.error(
+                "[ERROR] Refusing to relaunch %s with untrusted executable path: %r",
+                record.name,
+                raw_cmd[0],
+            )
+            return False
+
+        # Reject arguments containing null bytes
+        if any("\x00" in arg for arg in raw_cmd[1:]):
+            logger.error("[ERROR] Refusing to relaunch %s with malformed arguments.", record.name)
+            return False
+
+        cmd = [safe_exe, *raw_cmd[1:]]
 
         # Skip if already running again (e.g., user reopened it manually)
         running_names = {p.normalized_name for p in self.list_processes()}
@@ -664,10 +770,10 @@ class WindowsPlatform(PlatformBackend):
             flags = _subprocess_creation_flags() | int(
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             )
-        cwd = record.cwd if (record.cwd and os.path.isdir(record.cwd)) else None
+        cwd = record.cwd if (record.cwd and not os.path.islink(record.cwd) and os.path.isdir(record.cwd)) else None
 
         try:
-            subprocess.Popen(
+            subprocess.Popen(  # noqa: S603
                 cmd,
                 cwd=cwd,
                 stdin=subprocess.DEVNULL,
@@ -834,13 +940,19 @@ class WindowsPlatform(PlatformBackend):
             utility_id, pause_args, _resume_args = spec
             if utility_id in handled_utilities:
                 continue
-            if not proc.exe:
-                logger.debug("Skipping pause for %s (pid=%d): no executable path.", proc.name, proc.pid)
+            allowed_exes = UTILITY_ALLOWED_EXES.get(utility_id)
+            safe_exe = validate_safe_executable_path(proc.exe, expected_names=allowed_exes)
+            if safe_exe is None:
+                logger.warning(
+                    "[ERROR] Refusing to pause %s with untrusted executable path: %r",
+                    utility_id,
+                    proc.exe,
+                )
                 continue
 
-            cmd = [proc.exe, *pause_args]
+            cmd = [safe_exe, *pause_args]
             try:
-                res = subprocess.run(
+                res = subprocess.run(  # noqa: S603
                     cmd,
                     capture_output=True,
                     text=True,
@@ -852,11 +964,11 @@ class WindowsPlatform(PlatformBackend):
                     record = PausedUtilityRecord(
                         utility=utility_id,
                         process_name=proc.name,
-                        exe=proc.exe,
+                        exe=safe_exe,
                     )
                     paused.append(record)
                     handled_utilities.add(utility_id)
-                    logger.info("[ENTER] Paused background utility %s (%s)", utility_id, proc.exe)
+                    logger.info("[ENTER] Paused background utility %s (%s)", utility_id, safe_exe)
                 else:
                     logger.warning(
                         "Utility pause command %s exited with code %d: %s",
@@ -873,11 +985,20 @@ class WindowsPlatform(PlatformBackend):
         resumed: list[str] = []
         for record in records:
             resume_args = UTILITY_RESUME_ARGS.get(record.utility)
-            if not resume_args or not record.exe:
+            allowed_exes = UTILITY_ALLOWED_EXES.get(record.utility)
+            if not resume_args or not allowed_exes:
                 continue
-            cmd = [record.exe, *resume_args]
+            safe_exe = validate_safe_executable_path(record.exe, expected_names=allowed_exes)
+            if safe_exe is None:
+                logger.error(
+                    "[ERROR] Refusing to resume %s with untrusted executable path: %r",
+                    record.utility,
+                    record.exe,
+                )
+                continue
+            cmd = [safe_exe, *resume_args]
             try:
-                res = subprocess.run(
+                res = subprocess.run(  # noqa: S603
                     cmd,
                     capture_output=True,
                     text=True,
@@ -887,7 +1008,7 @@ class WindowsPlatform(PlatformBackend):
                 )
                 if res.returncode == 0:
                     resumed.append(record.utility)
-                    logger.info("[REVERT] Resumed background utility %s (%s)", record.utility, record.exe)
+                    logger.info("[REVERT] Resumed background utility %s (%s)", record.utility, safe_exe)
                 else:
                     logger.warning(
                         "Utility resume command %s exited with code %d: %s",
@@ -938,7 +1059,8 @@ class WindowsPlatform(PlatformBackend):
                     except FileNotFoundError:
                         pass
                 else:
-                    assert value is not None
+                    if value is None:
+                        return False
                     winreg.SetValueEx(key, value_name, 0, winreg.REG_DWORD, int(value))
             return True
         except OSError as exc:
@@ -1044,8 +1166,8 @@ class WindowsPlatform(PlatformBackend):
             try:
                 if psapi.EmptyWorkingSet(handle):
                     trimmed += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("EmptyWorkingSet failed for %s (pid=%d): %s", proc.name, proc.pid, exc)
             finally:
                 kernel32.CloseHandle(handle)
 

@@ -22,6 +22,9 @@ class StateStore:
         """Load the persisted snapshot, returning None if missing or unreadable."""
         if not self.path.exists():
             return None
+        if self.path.is_symlink():
+            logger.warning("[ERROR] Refusing to read symlinked state file: %s", self.path)
+            return None
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
@@ -33,11 +36,17 @@ class StateStore:
             return None
 
     def save(self, snapshot: SessionSnapshot) -> None:
-        """Atomically persist the snapshot to disk."""
+        """Atomically persist the snapshot to disk with symlink checks and owner-only permissions."""
+        if self.path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlinked state file: {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+        if tmp_path.is_symlink():
+            raise ValueError(f"Refusing to write to symlinked temporary state file: {tmp_path}")
         payload = json.dumps(snapshot.to_dict(), indent=2) + "\n"
         tmp_path.write_text(payload, encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, self.path)
 
     def clear(self) -> None:
