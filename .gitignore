@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.venv/
+venv/
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+
+# Runtime state & blind-debugging logs
+state.json
+state.json.tmp
+gamemode.log
+gamemode.log.*
+crash.log

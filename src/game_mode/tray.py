@@ -1,0 +1,161 @@
+"""Optional Windows System Tray UI powered by pystray and Pillow."""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+from game_mode.config import load_config
+from game_mode.models import SessionSnapshot, SwitcherState
+from game_mode.watcher import GameModeController
+
+logger = logging.getLogger(__name__)
+
+# Help PyInstaller bundle the Windows tray backend statically with `--onefile`
+if sys.platform == "win32":
+    try:
+        import pystray._win32  # noqa: F401
+    except Exception:
+        pass
+
+
+def _create_icon_image(state: SwitcherState) -> Any:
+    """Render a crisp 64x64 status icon badge for the system tray."""
+    from PIL import Image, ImageDraw
+
+    palette = {
+        SwitcherState.IDLE: ("#475569", "#94A3B8"),           # Slate gray
+        SwitcherState.ACTIVE: ("#10B981", "#A7F3D0"),         # Emerald green
+        SwitcherState.MANUAL_ACTIVE: ("#3B82F6", "#BFDBFE"),  # Electric blue
+        SwitcherState.PENDING_REVERT: ("#F59E0B", "#FDE68A"), # Amber
+        SwitcherState.PAUSED: ("#6B7280", "#E5E7EB"),         # Muted gray
+    }
+    bg_color, fg_color = palette.get(state, ("#475569", "#94A3B8"))
+
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    # Outer rounded badge
+    draw.ellipse((4, 4, 60, 60), fill=bg_color)
+    # Inner gamepad/bolt emblem (simple diamond/controller silhouette)
+    draw.polygon([(34, 14), (20, 35), (31, 35), (28, 50), (44, 29), (33, 29)], fill=fg_color)
+    return img
+
+
+def _format_tooltip(state: SwitcherState, snapshot: SessionSnapshot | None) -> str:
+    if state == SwitcherState.ACTIVE and snapshot:
+        return f"Auto Game-Mode: ACTIVE ({snapshot.triggered_by})"
+    if state == SwitcherState.MANUAL_ACTIVE:
+        return "Auto Game-Mode: ACTIVE (Manual)"
+    if state == SwitcherState.PENDING_REVERT:
+        return "Auto Game-Mode: Reverting soon..."
+    if state == SwitcherState.PAUSED:
+        return "Auto Game-Mode: Paused"
+    return "Auto Game-Mode: Watching"
+
+
+def run_tray_app(controller: GameModeController, config_path: Path | None) -> None:
+    """Launch the system tray icon alongside the background watcher thread."""
+    try:
+        import pystray
+    except ImportError as exc:
+        raise RuntimeError(
+            "System tray mode requires `pystray` and `Pillow`. "
+            "Install with: pip install pystray Pillow"
+        ) from exc
+
+    stop_event = threading.Event()
+    icon_holder: dict[str, Any] = {}
+
+    def _refresh_icon(state: SwitcherState, snapshot: SessionSnapshot | None) -> None:
+        icon = icon_holder.get("icon")
+        if icon is None:
+            return
+        try:
+            icon.icon = _create_icon_image(state)
+            icon.title = _format_tooltip(state, snapshot)
+            icon.update_menu()
+        except Exception as exc:
+            logger.debug("Tray icon update error: %s", exc)
+
+    controller._on_state_change = _refresh_icon
+
+    def _toggle_manual(_icon: Any, _item: Any) -> None:
+        if controller.state in {SwitcherState.ACTIVE, SwitcherState.MANUAL_ACTIVE, SwitcherState.PENDING_REVERT}:
+            controller.revert(delay_relaunch=False)
+        else:
+            controller.activate_manual()
+
+    def _toggle_pause(_icon: Any, _item: Any) -> None:
+        if controller.state == SwitcherState.PAUSED:
+            controller.resume()
+        else:
+            controller.pause()
+
+    def _reload_cfg(_icon: Any, _item: Any) -> None:
+        try:
+            cfg = load_config(config_path)
+            controller.reload_config(cfg)
+        except Exception as exc:
+            logger.error("Failed to reload config: %s", exc)
+
+    def _open_cfg(_icon: Any, _item: Any) -> None:
+        if config_path is None or not config_path.exists():
+            return
+        if sys.platform == "win32":
+            os.startfile(str(config_path))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", str(config_path)])
+
+    def _quit(icon: Any, _item: Any) -> None:
+        stop_event.set()
+        icon.stop()
+
+    def _status_text(_item: Any) -> str:
+        return _format_tooltip(controller.state, controller.snapshot)
+
+    def _toggle_label(_item: Any) -> str:
+        if controller.state in {SwitcherState.ACTIVE, SwitcherState.MANUAL_ACTIVE, SwitcherState.PENDING_REVERT}:
+            return "Revert Game Mode Now"
+        return "Activate Game Mode Now"
+
+    def _pause_label(_item: Any) -> str:
+        return "Resume Auto-Watch" if controller.state == SwitcherState.PAUSED else "Pause Auto-Watch"
+
+    menu = pystray.Menu(
+        pystray.MenuItem(_status_text, lambda _i, _m: None, enabled=False),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(_toggle_label, _toggle_manual),
+        pystray.MenuItem(_pause_label, _toggle_pause),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Reload Config", _reload_cfg),
+        pystray.MenuItem("Open Config File", _open_cfg, enabled=lambda _i: config_path is not None and config_path.exists()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Revert & Quit", _quit),
+    )
+
+    icon = pystray.Icon(
+        "auto-game-mode",
+        _create_icon_image(controller.state),
+        _format_tooltip(controller.state, controller.snapshot),
+        menu,
+    )
+    icon_holder["icon"] = icon
+
+    watcher_thread = threading.Thread(
+        target=controller.run_forever,
+        args=(stop_event,),
+        name="game-mode-watcher",
+        daemon=True,
+    )
+    watcher_thread.start()
+
+    try:
+        icon.run()
+    finally:
+        stop_event.set()
+        watcher_thread.join(timeout=5.0)

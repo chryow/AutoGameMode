@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-game-mode"
+version = "1.0.0"
+description = "Windows Auto Game-Mode Profile Switcher: watches for game launches, activates High Performance power plan, Focus Assist / DND, and closes heavy background apps—then reverts everything when the game exits."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Auto Game-Mode Contributors" }]
+keywords = ["windows", "gaming", "power-plan", "focus-assist", "dnd", "automation"]
+dependencies = [
+    "psutil>=5.9.0",
+]
+
+[project.optional-dependencies]
+tray = [
+    "pystray>=0.19.5",
+    "Pillow>=10.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+game-mode = "game_mode.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

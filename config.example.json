@@ -1,0 +1,149 @@
+{
+  "poll_interval_seconds": 2.0,
+  "exit_grace_seconds": 10.0,
+  "relaunch_delay_seconds": 1.5,
+  "revert_on_exit": true,
+  "log_level": "INFO",
+  "log_file": null,
+  "power": {
+    "enabled": true,
+    "target_plan": "high_performance",
+    "create_if_missing": true
+  },
+  "focus_assist": {
+    "enabled": true,
+    "method": "both",
+    "wnf_mode": "fullscreen"
+  },
+  "games": [
+    {
+      "name": "Valorant",
+      "processes": [
+        "VALORANT-Win64-Shipping.exe"
+      ],
+      "power_plan": null,
+      "extra_close_apps": [],
+      "keep_apps": [
+        "Discord.exe",
+        "SmartDownloads.exe",
+        "AudioProfileSwitcher.exe"
+      ]
+    },
+    {
+      "name": "Counter-Strike 2",
+      "processes": [
+        "cs2.exe"
+      ],
+      "power_plan": null,
+      "extra_close_apps": [],
+      "keep_apps": [
+        "SmartDownloads.exe",
+        "AudioProfileSwitcher.exe"
+      ]
+    },
+    {
+      "name": "League of Legends",
+      "processes": [
+        "League of Legends.exe"
+      ],
+      "power_plan": null,
+      "extra_close_apps": [],
+      "keep_apps": [
+        "SmartDownloads.exe",
+        "AudioProfileSwitcher.exe"
+      ]
+    },
+    {
+      "name": "Apex Legends",
+      "processes": [
+        "r5apex.exe",
+        "r5apex_dx12.exe"
+      ],
+      "power_plan": null,
+      "extra_close_apps": [],
+      "keep_apps": [
+        "SmartDownloads.exe",
+        "AudioProfileSwitcher.exe"
+      ]
+    },
+    {
+      "name": "Overwatch 2",
+      "processes": [
+        "Overwatch.exe"
+      ],
+      "power_plan": null,
+      "extra_close_apps": [],
+      "keep_apps": [
+        "SmartDownloads.exe",
+        "AudioProfileSwitcher.exe"
+      ]
+    },
+    {
+      "name": "Fortnite",
+      "processes": [
+        "FortniteClient-Win64-Shipping.exe"
+      ],
+      "power_plan": null,
+      "extra_close_apps": [],
+      "keep_apps": [
+        "SmartDownloads.exe",
+        "AudioProfileSwitcher.exe"
+      ]
+    }
+  ],
+  "close_apps": [
+    {
+      "process": "chrome.exe",
+      "relaunch": true,
+      "graceful_timeout_seconds": 5.0,
+      "force_kill": true
+    },
+    {
+      "process": "msedge.exe",
+      "relaunch": true,
+      "graceful_timeout_seconds": 5.0,
+      "force_kill": true
+    },
+    {
+      "process": "Spotify.exe",
+      "relaunch": true,
+      "graceful_timeout_seconds": 4.0,
+      "force_kill": true
+    },
+    {
+      "process": "Slack.exe",
+      "relaunch": true,
+      "graceful_timeout_seconds": 4.0,
+      "force_kill": true
+    },
+    {
+      "process": "ms-teams.exe",
+      "relaunch": true,
+      "graceful_timeout_seconds": 4.0,
+      "force_kill": true
+    },
+    {
+      "process": "OneDrive.exe",
+      "relaunch": true,
+      "graceful_timeout_seconds": 4.0,
+      "force_kill": false
+    },
+    {
+      "process": "wallpaper64.exe",
+      "relaunch": true,
+      "graceful_timeout_seconds": 3.0,
+      "force_kill": true
+    }
+  ],
+  "auto_close_heavy": {
+    "enabled": false,
+    "memory_threshold_mb": 1024.0,
+    "relaunch": true,
+    "safelist": [
+      "Discord.exe",
+      "OBS64.exe",
+      "SmartDownloads.exe",
+      "AudioProfileSwitcher.exe"
+    ]
+  }
+}

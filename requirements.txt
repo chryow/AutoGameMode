@@ -1,0 +1,4 @@
+psutil>=5.9.0
+# Optional system tray icon support (Windows)
+pystray>=0.19.5
+Pillow>=10.0.0
