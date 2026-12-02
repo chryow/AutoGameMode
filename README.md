@@ -46,12 +46,19 @@ Automatically optimizes Windows when a configured game (like **Valorant**, **Cou
 7. **Crash & Reboot Safe**
    - Persists the complete pre-game snapshot (power plan, Focus Assist, Game DVR registry values, paused utilities, boosted PIDs, and closed apps) atomically to `state.json`. If your PC crashes or the watcher restarts after a game exits, it automatically reverts any stale Game Mode settings on startup.
 
+8. **On-Demand Control Center UI & Read-Only Pre-Flight PC Audit (Zero Background Overhead)**
+   - **Zero UI Overhead While Gaming**: The background tray watcher stays 100% headless (`~0%` CPU, no Electron/WebView). Clicking **Open Control Center...** in the tray menu (or running `game-mode ui`) launches a lightweight standard-library `tkinter`/`ttk` window in a short-lived child process that frees 100% of its memory as soon as you close it.
+   - **Curated One-Click Presets**: Switch cleanly between **Desktop Max**, **Streaming Safe (OBS / TikTok LIVE Studio + Discord)**, and **Laptop Cool (No High Perf Heat)**—edits save immediately to `config.json` and hot-reload into the watcher.
+   - **Games & Live Process Picker**: Toggle watched games on/off (`Valorant`, `Apex Legends`, `KovaaK's`, `CS2`, `LoL`, `Overwatch 2`, `Fortnite`), add custom games or close-and-relaunch apps directly from a **Pick Running...** live process picker (no Task Manager hunting), and manage protected `streaming_apps` and `voice_apps`.
+   - **Transparent Tweaks**: Every switch shows both what it does and the exact Windows API or `HKCU` registry key underneath—plus a **Start with Windows** toggle (`HKCU\...\Run`).
+   - **Read-Only Pre-Flight PC Audit (`game-mode audit`)**: Checks the real factors that affect FPS and frame-time stability—Monitor Refresh Rate (`EnumDisplaySettingsW`), RAM speed & XMP/EXPO (`Win32_PhysicalMemory`), GPU & Intel Arc ReBAR reminder (`Win32_VideoController`), Windows HAGS / Game Mode / Game DVR / Transparency, laptop battery/thermal guidance, and HKCU startup items—with one-click allowlisted `ms-settings:` shortcuts and zero hidden tweaks.
+
 ---
 
 ## Quick Start (Windows)
 
 ### Option A: Zero-Install `.exe` (GitHub Releases / Actions)
-Download `AutoGameMode-win-x64.exe` (and verify against `SHA256SUMS.txt`) from Releases or the **Build Windows Executable** workflow artifact, place it in any writable folder, and double-click it. It will create `config.json` alongside the `.exe`, log transitions to `gamemode.log`, and run quietly in your system tray.
+Download `AutoGameMode-win-x64.exe` (and verify against `SHA256SUMS.txt`) from Releases or the **Build Windows Executable** workflow artifact, place it in any writable folder, and double-click it. It creates `config.json` alongside the `.exe`, logs transitions to `gamemode.log`, and runs quietly in your system tray. Right-click (or double-click) the tray icon to open the **Control Center**, toggle **Watched Games**, or enable **Start with Windows**.
 
 ### Option B: Python Source Install
 
@@ -62,11 +69,15 @@ pip install -e ".[tray]"
 # 2. Generate a config file in %LOCALAPPDATA%\AutoGameMode\config.json
 game-mode init-config
 
-# 3. Preview safely without changing Windows settings
+# 3. Run a read-only hardware & Windows pre-flight audit, or open the Control Center UI
+game-mode audit
+game-mode ui
+
+# 4. Preview safely without changing Windows settings
 game-mode simulate
 game-mode run --dry-run
 
-# 4. Run live (console mode or system tray mode)
+# 5. Run live (console mode or system tray mode)
 game-mode run
 game-mode run --tray
 ```
@@ -79,6 +90,9 @@ pyinstaller --onefile --noconsole --name AutoGameMode-win-x64 src/game_mode/laun
 ```
 
 ### Start Automatically with Windows
+
+- **Easiest (zero admin rights):** Right-click the tray icon → toggle **Start with Windows** (or toggle it inside **Control Center → Transparent Tweaks**), which manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AutoGameMode`.
+- **Optional Task Scheduler scripts (Python source install):**
 
 ```powershell
 # Registers a silent Task Scheduler logon task using pythonw.exe --tray
@@ -95,6 +109,8 @@ pyinstaller --onefile --noconsole --name AutoGameMode-win-x64 src/game_mode/laun
 | Command | Description |
 | --- | --- |
 | `game-mode run [--tray] [--dry-run] [-c PATH]` | Start watching for configured games continuously |
+| `game-mode ui [--dry-run] [-c PATH]` | Open the on-demand Control Center settings & audit UI |
+| `game-mode audit [--json] [-c PATH]` | Run read-only hardware & Windows gaming pre-flight checks |
 | `game-mode status [--json]` | Show whether Game Mode is currently active and what will be reverted |
 | `game-mode activate [--game NAME] [--dry-run]` | Manually activate Game Mode immediately |
 | `game-mode revert [--dry-run]` | Manually revert an active Game Mode session |

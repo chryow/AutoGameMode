@@ -228,6 +228,29 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from game_mode.ui import run_control_center
+
+    cfg_path = Path(args.config) if args.config else default_config_path()
+    return run_control_center(cfg_path, dry_run=args.dry_run)
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from game_mode.preflight import run_preflight_audit
+
+    cfg, _ = _load_or_default(args.config)
+    findings = run_preflight_audit(cfg)
+    if args.json:
+        print(json.dumps([f.to_dict() for f in findings], indent=2))
+        return 0
+    print("=== AutoGameMode Pre-Flight PC Audit (Read-Only) ===")
+    for item in findings:
+        print(f"[{item.status.upper():4s}] {item.category} - {item.title}: {item.summary}")
+        if item.recommendation:
+            print(f"       Tip: {item.recommendation}")
+    return 0
+
+
 def _cmd_simulate(args: argparse.Namespace) -> int:
     """Demonstrate the complete Valorant launch -> Game Mode -> exit -> revert lifecycle."""
     cfg, _ = _load_or_default(args.config)
@@ -381,6 +404,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("-c", "--config", help="Path to config.json")
     p_rm.add_argument("--name", required=True, help="Display name of the game to remove.")
     p_rm.set_defaults(func=_cmd_remove_game)
+
+    # ui
+    p_ui = sub.add_parser("ui", help="Open the on-demand Control Center settings & audit UI.")
+    p_ui.add_argument("-c", "--config", help="Path to config.json")
+    p_ui.add_argument("--dry-run", action="store_true", help="Run manual actions in dry-run mode.")
+    p_ui.set_defaults(func=_cmd_ui)
+
+    # audit
+    p_audit = sub.add_parser("audit", help="Run read-only hardware & Windows gaming pre-flight checks.")
+    p_audit.add_argument("-c", "--config", help="Path to config.json")
+    p_audit.add_argument("--json", action="store_true", help="Output audit findings as JSON.")
+    p_audit.set_defaults(func=_cmd_audit)
 
     # simulate
     p_sim = sub.add_parser("simulate", help="Run a safe dry-run simulation of a Valorant session.")

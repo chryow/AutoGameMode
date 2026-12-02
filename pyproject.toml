@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-game-mode"
-version = "1.0.2"
+version = "1.1.0"
 description = "Windows Auto Game-Mode Profile Switcher: watches for game launches, activates High Performance power plan, Focus Assist / DND, and closes heavy background apps—then reverts everything when the game exits."
 readme = "README.md"
 requires-python = ">=3.10"

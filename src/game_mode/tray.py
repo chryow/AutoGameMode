@@ -159,6 +159,34 @@ def run_tray_app(controller: GameModeController, config_path: Path | None) -> No
             if opener:
                 subprocess.Popen([opener, resolved])  # noqa: S603
 
+    ui_proc_holder: dict[str, Any] = {"proc": None}
+
+    def _open_control_center(_icon: Any, _item: Any) -> None:
+        from game_mode.paths import is_frozen
+        from game_mode.platform.windows import _subprocess_creation_flags
+
+        existing = ui_proc_holder.get("proc")
+        if existing is not None and existing.poll() is None:
+            return
+
+        if is_frozen():
+            cmd = [str(Path(sys.executable).resolve()), "ui"]
+        else:
+            cmd = [str(Path(sys.executable).resolve()), "-m", "game_mode", "ui"]
+        if config_path is not None:
+            cmd.extend(["--config", str(config_path.resolve())])
+
+        try:
+            ui_proc_holder["proc"] = subprocess.Popen(  # noqa: S603
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_subprocess_creation_flags(),
+            )
+        except OSError as exc:
+            logger.error("[ERROR] Failed to launch Control Center UI: %s", exc)
+
     def _quit(icon: Any, _item: Any) -> None:
         stop_event.set()
         icon.stop()
@@ -177,6 +205,7 @@ def run_tray_app(controller: GameModeController, config_path: Path | None) -> No
     menu = pystray.Menu(
         pystray.MenuItem(_status_text, lambda _i, _m: None, enabled=False),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Open Control Center...", _open_control_center, default=True),
         pystray.MenuItem(_toggle_label, _toggle_manual),
         pystray.MenuItem(_pause_label, _toggle_pause),
         pystray.MenuItem("Watched Games", pystray.Menu(_build_games_submenu)),

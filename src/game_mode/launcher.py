@@ -29,11 +29,18 @@ from game_mode.platform.windows import harden_dll_search_path
 
 logger = logging.getLogger(__name__)
 
-# Help PyInstaller discover the tray module and Windows backend statically
+# Help PyInstaller discover tray, UI (tkinter), and pre-flight modules statically
 try:
+    import tkinter  # noqa: F401
+    import tkinter.messagebox  # noqa: F401
+    import tkinter.simpledialog  # noqa: F401
+    import tkinter.ttk  # noqa: F401
+
+    import game_mode.preflight  # noqa: F401
     import game_mode.tray  # noqa: F401
+    import game_mode.ui  # noqa: F401
 except Exception as exc:
-    logger.debug("Optional tray module import skipped at module load: %s", exc)
+    logger.debug("Optional tray/UI module import skipped at module load: %s", exc)
 
 
 def launch(argv: Sequence[str] | None = None) -> int:
