@@ -60,6 +60,7 @@ class TestGameModeController(unittest.TestCase):
             close_apps=[
                 BackgroundAppRule(process="chrome.exe", relaunch=True),
                 BackgroundAppRule(process="Spotify.exe", relaunch=True),
+                BackgroundAppRule(process="Slack.exe", relaunch=False),
                 BackgroundAppRule(process="OneDrive.exe", relaunch=False),
             ],
         )
@@ -75,6 +76,7 @@ class TestGameModeController(unittest.TestCase):
                 _make_proc(11, "Spotify.exe", mem=250),
                 _make_proc(12, "OneDrive.exe", mem=120),
                 _make_proc(13, "Discord.exe", mem=200),
+                _make_proc(14, "Slack.exe", mem=310),
             ]
             ctrl, plat, store = self._build_env(tmp, initial_procs=desktop)
 
@@ -89,9 +91,11 @@ class TestGameModeController(unittest.TestCase):
             self.assertEqual(plat.active_power_plan.name, "High performance")
             self.assertTrue(plat.focus_assist_enabled)
 
-            # Chrome, Spotify, OneDrive closed; Discord kept via Valorant's keep_apps!
+            # Chrome, Spotify, Slack closed; Discord kept via keep_apps; OneDrive paused without killing!
             remaining = {p.name for p in plat.list_processes()}
-            self.assertEqual(remaining, {"Discord.exe", "VALORANT-Win64-Shipping.exe"})
+            self.assertEqual(remaining, {"Discord.exe", "OneDrive.exe", "VALORANT-Win64-Shipping.exe"})
+            self.assertEqual([u.utility for u in plat.paused_utilities], ["onedrive"])
+            self.assertIn(99, plat.boosted_pids)
             self.assertIsNotNone(store.load())
 
             # 3. Valorant exits -> enters PENDING_REVERT (does NOT revert early!)
@@ -107,9 +111,10 @@ class TestGameModeController(unittest.TestCase):
             self.assertEqual(ctrl.poll_once(now=60.0), SwitcherState.IDLE)
             self.assertEqual(plat.active_power_plan.name, "Balanced")
             self.assertFalse(plat.focus_assist_enabled)
+            self.assertEqual(plat.resumed_utilities, ["onedrive"])
             self.assertIsNone(store.load())
 
-            # Chrome & Spotify relaunched; OneDrive (relaunch=False) stays closed
+            # Chrome & Spotify relaunched; Slack (relaunch=False) stays closed
             relaunched = {r.name for r in plat.relaunched_records}
             self.assertEqual(relaunched, {"chrome.exe", "Spotify.exe"})
 

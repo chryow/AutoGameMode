@@ -1,4 +1,4 @@
-"""Core Game-Mode state machine, process watcher, and live config reloader."""
+"""Core Game-Mode state machine, process watcher, live config reloader, and optimization orchestrator."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ from typing import Callable
 from game_mode.config import AppConfig, BackgroundAppRule, GameEntry, load_config
 from game_mode.models import (
     ClosedAppRecord,
+    PausedUtilityRecord,
     ProcessInfo,
+    RegistryValueSnapshot,
     SessionSnapshot,
     SwitcherState,
 )
@@ -28,7 +30,7 @@ def _utc_now_iso() -> str:
 
 
 class GameModeController:
-    """Watches for configured games, applies Game Mode, reloads config live, and cleanly reverts on exit."""
+    """Watches for configured games, applies Game Mode optimizations, reloads config live, and reverts cleanly."""
 
     def __init__(
         self,
@@ -144,7 +146,7 @@ class GameModeController:
                 return True
 
             processes = self.platform.list_processes()
-            matched_games, _ = self._detect_running_games(processes)
+            matched_games, _, _ = self._detect_running_games(processes)
             if matched_games:
                 logger.info(
                     "[INFO] Crash recovery: adopting active Game Mode session; game(s) still running: %s",
@@ -169,18 +171,36 @@ class GameModeController:
     # ------------------------------------------------------------------
     def _detect_running_games(
         self, processes: list[ProcessInfo]
-    ) -> tuple[list[GameEntry], list[str]]:
-        running_names = {p.normalized_name for p in processes}
+    ) -> tuple[list[GameEntry], list[str], list[ProcessInfo]]:
+        by_norm: dict[str, list[ProcessInfo]] = defaultdict(list)
+        for proc in processes:
+            norm = proc.normalized_name
+            if norm:
+                by_norm[norm].append(proc)
+
         matched_games: list[GameEntry] = []
         matched_proc_names: list[str] = []
+        matched_procs: list[ProcessInfo] = []
+        seen_pids: set[int] = set()
 
         for game in self.config.games:
-            hits = [p for p in game.processes if p.strip().lower() in running_names]
+            hits = [p for p in game.processes if p.strip().lower() in by_norm]
             if hits:
                 matched_games.append(game)
                 matched_proc_names.extend(hits)
+                for hit_name in hits:
+                    for proc in by_norm[hit_name.strip().lower()]:
+                        if proc.pid not in seen_pids:
+                            seen_pids.add(proc.pid)
+                            matched_procs.append(proc)
 
-        return matched_games, matched_proc_names
+        return matched_games, matched_proc_names, matched_procs
+
+    def _all_watched_game_names(self) -> set[str]:
+        names: set[str] = set()
+        for game in self.config.games:
+            names.update(game.normalized_processes())
+        return names
 
     def _resolve_power_target(self, games: list[GameEntry]) -> str:
         for game in games:
@@ -192,6 +212,8 @@ class GameModeController:
         self,
         processes: list[ProcessInfo],
         games: list[GameEntry],
+        *,
+        paused_process_names: set[str] | None = None,
     ) -> list[tuple[str, list[ProcessInfo], BackgroundAppRule]]:
         """Determine which running background apps should be closed for the active game(s)."""
         by_name: dict[str, list[ProcessInfo]] = defaultdict(list)
@@ -203,8 +225,8 @@ class GameModeController:
             by_name[norm].append(proc)
             display_names.setdefault(norm, proc.name)
 
-        # Never close watched games or apps explicitly kept by an active game
-        keep_set: set[str] = set()
+        # Never close watched games, paused background utilities, or apps kept by an active game
+        keep_set: set[str] = set(paused_process_names or set())
         for game in self.config.games:
             keep_set.update(game.normalized_processes())
         for game in games:
@@ -268,6 +290,19 @@ class GameModeController:
 
         return selected
 
+    def _boost_new_game_procs_locked(self, matched_procs: list[ProcessInfo]) -> None:
+        """Boost any newly spawned watched game PIDs during an active session."""
+        if not self.config.boost_game_priority or self._snapshot is None or not matched_procs:
+            return
+        already_boosted = set(self._snapshot.boosted_game_pids)
+        new_procs = [p for p in matched_procs if p.pid not in already_boosted]
+        if not new_procs:
+            return
+        newly_boosted = self.platform.boost_game_processes(new_procs)
+        if newly_boosted:
+            self._snapshot.boosted_game_pids.extend(newly_boosted)
+            self.state_store.save(self._snapshot)
+
     # ------------------------------------------------------------------
     # Activation & Revert
     # ------------------------------------------------------------------
@@ -277,6 +312,7 @@ class GameModeController:
         triggered_by: str,
         games: list[GameEntry],
         game_processes: list[str],
+        matched_game_procs: list[ProcessInfo],
         processes: list[ProcessInfo],
         manual: bool,
     ) -> SessionSnapshot:
@@ -303,8 +339,26 @@ class GameModeController:
                 self.config.focus_assist.wnf_mode,
             )
 
+        # 3. Disable silent background Game DVR & force Windows Game Mode
+        previous_game_dvr: list[RegistryValueSnapshot] = []
+        if self.config.disable_background_recording:
+            previous_game_dvr = self.platform.configure_game_dvr()
+
+        # 2. Pause GPU & disk-heavy background utilities without killing them
+        paused_utilities: list[PausedUtilityRecord] = []
+        paused_proc_names: set[str] = set()
+        if self.config.pause_background_utilities:
+            paused_utilities = self.platform.pause_background_utilities(processes)
+            paused_proc_names = {u.process_name.strip().lower() for u in paused_utilities}
+
+        # Close configured/heavy background apps (skipping utilities already paused cleanly)
         closed_records: list[ClosedAppRecord] = []
-        for app_name, app_procs, rule in self._select_apps_to_close(processes, games):
+        closed_pids: set[int] = set()
+        for app_name, app_procs, rule in self._select_apps_to_close(
+            processes,
+            games,
+            paused_process_names=paused_proc_names,
+        ):
             record = self.platform.close_application(
                 app_name,
                 app_procs,
@@ -314,12 +368,29 @@ class GameModeController:
             )
             if record is not None:
                 closed_records.append(record)
+                closed_pids.update(record.closed_pids)
                 logger.info(
                     "[ENTER] Closed background app: %s (%d pid(s), relaunch=%s)",
                     record.name,
                     len(record.closed_pids),
                     record.relaunch,
                 )
+
+        # 1. Boost watched game process priority & disable EcoQoS throttling
+        boosted_pids: list[int] = []
+        if self.config.boost_game_priority and matched_game_procs:
+            boosted_pids = self.platform.boost_game_processes(matched_game_procs)
+
+        # 4. One-shot Working Set RAM trim on remaining non-protected, non-game user processes
+        trimmed_count = 0
+        if self.config.trim_background_ram:
+            remaining_procs = [p for p in processes if p.pid not in closed_pids]
+            game_pids = {p.pid for p in matched_game_procs}
+            trimmed_count = self.platform.trim_background_ram(
+                remaining_procs,
+                skip_pids=game_pids,
+                skip_names=self._all_watched_game_names(),
+            )
 
         snapshot = SessionSnapshot(
             active=True,
@@ -331,6 +402,10 @@ class GameModeController:
             applied_power_plan=applied_power,
             previous_focus_assist=previous_focus,
             closed_apps=closed_records,
+            boosted_game_pids=boosted_pids,
+            paused_utilities=paused_utilities,
+            previous_game_dvr=previous_game_dvr,
+            trimmed_process_count=trimmed_count,
         )
         self._snapshot = snapshot
         self._active_games = list(games)
@@ -351,6 +426,15 @@ class GameModeController:
 
         logger.info("[REVERT] Reverting Game Mode (was triggered by: %s)", snapshot.triggered_by)
 
+        if snapshot.boosted_game_pids:
+            restored_pids = self.platform.restore_game_processes(snapshot.boosted_game_pids)
+            if restored_pids:
+                logger.info("[REVERT] Restored priority/throttling on %d running game pid(s).", len(restored_pids))
+
+        if snapshot.previous_game_dvr:
+            ok = self.platform.restore_game_dvr(snapshot.previous_game_dvr)
+            logger.info("[REVERT] GameBar/GameDVR registry restore: %s", "OK" if ok else "failed")
+
         if snapshot.previous_power_plan is not None:
             ok = self.platform.restore_power_plan(snapshot.previous_power_plan)
             logger.info(
@@ -362,6 +446,15 @@ class GameModeController:
         if snapshot.previous_focus_assist is not None:
             ok = self.platform.restore_focus_assist(snapshot.previous_focus_assist)
             logger.info("[REVERT] Focus Assist / DND restore: %s", "OK" if ok else "failed")
+
+        if snapshot.paused_utilities:
+            resumed = self.platform.resume_background_utilities(snapshot.paused_utilities)
+            logger.info(
+                "[REVERT] Resumed %d/%d paused background utilit(y/ies): %s",
+                len(resumed),
+                len(snapshot.paused_utilities),
+                ", ".join(resumed) if resumed else "none",
+            )
 
         apps_to_relaunch = [a for a in snapshot.closed_apps if a.relaunch]
         if apps_to_relaunch:
@@ -403,11 +496,13 @@ class GameModeController:
                     raise ValueError(f"Unknown game profile: {game_name!r}")
 
             processes = self.platform.list_processes()
+            _, matched_proc_names, matched_game_procs = self._detect_running_games(processes)
             trigger = f"manual ({selected_games[0].name})" if selected_games else "manual"
             return self._activate_locked(
                 triggered_by=trigger,
                 games=selected_games,
-                game_processes=[],
+                game_processes=matched_proc_names,
+                matched_game_procs=matched_game_procs,
                 processes=processes,
                 manual=True,
             )
@@ -454,7 +549,9 @@ class GameModeController:
                 return self._state
 
             processes = self.platform.list_processes()
-            matched_games, matched_proc_names = self._detect_running_games(processes)
+            matched_games, matched_proc_names, matched_game_procs = self._detect_running_games(
+                processes
+            )
 
             if self._state == SwitcherState.IDLE:
                 if matched_games:
@@ -465,6 +562,7 @@ class GameModeController:
                         triggered_by=trigger,
                         games=matched_games,
                         game_processes=matched_proc_names,
+                        matched_game_procs=matched_game_procs,
                         processes=processes,
                         manual=False,
                     )
@@ -472,10 +570,11 @@ class GameModeController:
 
             if self._state == SwitcherState.ACTIVE:
                 if matched_games:
-                    # Keep tracking currently running games (handles seamless game switching)
+                    # Keep tracking currently running games & boost any newly appeared game PIDs
                     self._active_games = matched_games
                     if self._snapshot is not None:
                         self._snapshot.game_processes = list(matched_proc_names)
+                    self._boost_new_game_procs_locked(matched_game_procs)
                     return self._state
 
                 # All watched games exited
@@ -500,6 +599,7 @@ class GameModeController:
                     self._active_games = matched_games
                     self._exit_detected_at = None
                     self._set_state(SwitcherState.ACTIVE)
+                    self._boost_new_game_procs_locked(matched_game_procs)
                     return self._state
 
                 assert self._exit_detected_at is not None

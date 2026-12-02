@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Callable
 
-from game_mode.config import FocusAssistConfig, PowerConfig
+from game_mode.config import (
+    PROTECTED_SYSTEM_PROCESSES,
+    FocusAssistConfig,
+    PowerConfig,
+)
 from game_mode.models import (
     ClosedAppRecord,
     FocusAssistSnapshot,
+    PausedUtilityRecord,
     PowerPlanInfo,
     ProcessInfo,
+    RegistryValueSnapshot,
 )
 from game_mode.platform.base import PlatformBackend
 from game_mode.platform.windows import (
+    GAME_DVR_TARGETS,
+    PAUSABLE_UTILITIES,
     POWER_PLAN_ALIASES,
     build_relaunch_command,
     pick_primary_launch_process,
@@ -24,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 class DryRunPlatform(PlatformBackend):
-    """Non-destructive backend that simulates Windows power plans, Focus Assist, and processes.
+    """Non-destructive backend that simulates Windows power plans, Focus Assist, processes, and optimizations.
 
     Can either inspect real OS processes (via psutil if available) or run with an injected
     in-memory process list for deterministic testing and `game-mode simulate`.
@@ -38,6 +47,7 @@ class DryRunPlatform(PlatformBackend):
         processes: list[ProcessInfo] | None = None,
         process_provider: Callable[[], list[ProcessInfo]] | None = None,
         initial_focus_assist: FocusAssistSnapshot | None = None,
+        initial_game_dvr_registry: dict[tuple[str, str], int] | None = None,
     ) -> None:
         self.available_plans: list[PowerPlanInfo] = (
             list(available_plans)
@@ -66,6 +76,18 @@ class DryRunPlatform(PlatformBackend):
         self._process_provider = process_provider
         self.action_log: list[str] = []
         self.relaunched_records: list[ClosedAppRecord] = []
+        self.boosted_pids: set[int] = set()
+        self.paused_utilities: list[PausedUtilityRecord] = []
+        self.resumed_utilities: list[str] = []
+        self.game_dvr_registry: dict[tuple[str, str], int] = (
+            dict(initial_game_dvr_registry)
+            if initial_game_dvr_registry is not None
+            else {
+                (r"Software\Microsoft\GameBar", "AutoGameModeEnabled"): 0,
+                (r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"): 1,
+            }
+        )
+        self.trimmed_pids: list[int] = []
 
     def set_processes(self, processes: list[ProcessInfo]) -> None:
         """Replace the in-memory process table (useful for tests & simulation)."""
@@ -224,3 +246,109 @@ class DryRunPlatform(PlatformBackend):
         self.action_log.append(f"app:relaunch:{record.name}")
         logger.info("[DRY-RUN] Relaunched %s", record.name)
         return True
+
+    def boost_game_processes(self, processes: list[ProcessInfo]) -> list[int]:
+        boosted: list[int] = []
+        for proc in processes:
+            if proc.normalized_name in PROTECTED_SYSTEM_PROCESSES:
+                continue
+            if proc.pid not in self.boosted_pids:
+                self.boosted_pids.add(proc.pid)
+                boosted.append(proc.pid)
+                self.action_log.append(f"priority:boost:{proc.pid}")
+                logger.info("[DRY-RUN] Boosted priority & disabled EcoQoS for %s (pid=%d)", proc.name, proc.pid)
+        return boosted
+
+    def restore_game_processes(self, pids: list[int]) -> list[int]:
+        running_pids = {p.pid for p in self.list_processes()}
+        restored: list[int] = []
+        for pid in dict.fromkeys(pids):
+            self.boosted_pids.discard(pid)
+            if pid in running_pids:
+                restored.append(pid)
+                self.action_log.append(f"priority:restore:{pid}")
+                logger.info("[DRY-RUN] Restored NORMAL priority & cleared throttling for pid=%d", pid)
+        return restored
+
+    def pause_background_utilities(
+        self, processes: list[ProcessInfo]
+    ) -> list[PausedUtilityRecord]:
+        paused: list[PausedUtilityRecord] = []
+        seen: set[str] = set()
+        for proc in processes:
+            spec = PAUSABLE_UTILITIES.get(proc.normalized_name)
+            if spec is None or not proc.exe:
+                continue
+            utility_id = spec[0]
+            if utility_id in seen:
+                continue
+            seen.add(utility_id)
+            rec = PausedUtilityRecord(utility=utility_id, process_name=proc.name, exe=proc.exe)
+            paused.append(rec)
+            self.paused_utilities.append(rec)
+            self.action_log.append(f"utility:pause:{utility_id}")
+            logger.info("[DRY-RUN] Paused background utility %s (%s)", utility_id, proc.exe)
+        return paused
+
+    def resume_background_utilities(self, records: list[PausedUtilityRecord]) -> list[str]:
+        resumed: list[str] = []
+        for rec in records:
+            resumed.append(rec.utility)
+            self.resumed_utilities.append(rec.utility)
+            self.action_log.append(f"utility:resume:{rec.utility}")
+            logger.info("[DRY-RUN] Resumed background utility %s (%s)", rec.utility, rec.exe)
+        return resumed
+
+    def configure_game_dvr(self) -> list[RegistryValueSnapshot]:
+        snapshots: list[RegistryValueSnapshot] = []
+        for subkey, value_name, target_value in GAME_DVR_TARGETS:
+            key = (subkey, value_name)
+            existed = key in self.game_dvr_registry
+            prev = self.game_dvr_registry.get(key)
+            snapshots.append(
+                RegistryValueSnapshot(
+                    subkey=subkey,
+                    value_name=value_name,
+                    existed=existed,
+                    previous_value=prev,
+                )
+            )
+            self.game_dvr_registry[key] = target_value
+        self.action_log.append("game_dvr:configure")
+        logger.info("[DRY-RUN] Configured GameBar/GameDVR/GameConfigStore registry values.")
+        return snapshots
+
+    def restore_game_dvr(self, snapshots: list[RegistryValueSnapshot]) -> bool:
+        for snap in snapshots:
+            key = (snap.subkey, snap.value_name)
+            if snap.existed and snap.previous_value is not None:
+                self.game_dvr_registry[key] = snap.previous_value
+            else:
+                self.game_dvr_registry.pop(key, None)
+        self.action_log.append("game_dvr:restore")
+        logger.info("[DRY-RUN] Restored GameBar/GameDVR/GameConfigStore registry values.")
+        return True
+
+    def trim_background_ram(
+        self,
+        processes: list[ProcessInfo],
+        *,
+        skip_pids: set[int],
+        skip_names: set[str],
+    ) -> int:
+        protected_names = PROTECTED_SYSTEM_PROCESSES | {n.strip().lower() for n in skip_names if n.strip()}
+        my_pid = os.getpid()
+        count = 0
+        for proc in processes:
+            if (
+                proc.pid == my_pid
+                or proc.pid <= 4
+                or proc.pid in skip_pids
+                or proc.normalized_name in protected_names
+            ):
+                continue
+            self.trimmed_pids.append(proc.pid)
+            count += 1
+        self.action_log.append(f"ram:trim:{count}")
+        logger.info("[DRY-RUN] Trimmed working set RAM on %d background process(es).", count)
+        return count

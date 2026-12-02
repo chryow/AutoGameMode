@@ -11,16 +11,62 @@ import sys
 import time
 from typing import Any
 
-from game_mode.config import FocusAssistConfig, PowerConfig
+from game_mode.config import (
+    PROTECTED_SYSTEM_PROCESSES,
+    FocusAssistConfig,
+    PowerConfig,
+)
 from game_mode.models import (
     ClosedAppRecord,
     FocusAssistSnapshot,
+    PausedUtilityRecord,
     PowerPlanInfo,
     ProcessInfo,
+    RegistryValueSnapshot,
 )
 from game_mode.platform.base import PlatformBackend
 
 logger = logging.getLogger(__name__)
+
+# Win32 process priority, EcoQoS power throttling, and working set trim constants
+PROCESS_SET_QUOTA = 0x0100
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+HIGH_PRIORITY_CLASS = 0x00000080
+NORMAL_PRIORITY_CLASS = 0x00000020
+PROCESS_POWER_THROTTLING_CLASS = 4
+PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
+
+class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    """Win32 PROCESS_POWER_THROTTLING_STATE for SetProcessInformation(ProcessPowerThrottling)."""
+
+    _fields_ = [
+        ("Version", ctypes.c_uint32),
+        ("ControlMask", ctypes.c_uint32),
+        ("StateMask", ctypes.c_uint32),
+    ]
+
+
+# Utilities that support clean CLI pause/resume without terminating the process
+PAUSABLE_UTILITIES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "wallpaper32.exe": ("wallpaper_engine", ("-control", "pause"), ("-control", "play")),
+    "wallpaper64.exe": ("wallpaper_engine", ("-control", "pause"), ("-control", "play")),
+    "onedrive.exe": ("onedrive", ("/pause",), ("/resume",)),
+}
+
+UTILITY_RESUME_ARGS: dict[str, tuple[str, ...]] = {
+    "wallpaper_engine": ("-control", "play"),
+    "onedrive": ("/resume",),
+}
+
+# HKCU Game Mode / Game DVR DWORD targets: (subkey, value_name, desired_game_mode_value)
+GAME_DVR_TARGETS: tuple[tuple[str, str, int], ...] = (
+    (r"Software\Microsoft\GameBar", "AutoGameModeEnabled", 1),
+    (r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled", 0),
+    (r"System\GameConfigStore", "HistoricalCaptureEnabled", 0),
+)
 
 # Well-known Windows power scheme GUIDs
 POWER_PLAN_ALIASES: dict[str, tuple[str, str]] = {
@@ -625,3 +671,340 @@ class WindowsPlatform(PlatformBackend):
         except OSError as exc:
             logger.error("[ERROR] Failed to relaunch %s (%s): %s", record.name, cmd, exc)
             return False
+
+    # ------------------------------------------------------------------
+    # 1. Game Process Priority & Anti-Power Throttling (EcoQoS)
+    # ------------------------------------------------------------------
+    def boost_game_processes(self, processes: list[ProcessInfo]) -> list[int]:
+        """Set watched game PIDs to HIGH_PRIORITY_CLASS and disable EcoQoS throttling."""
+        boosted: list[int] = []
+        seen_pids: set[int] = set()
+        my_pid = os.getpid()
+        kernel32 = ctypes.windll.kernel32
+        access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+
+        for proc in processes:
+            if proc.pid in seen_pids or proc.pid == my_pid or proc.pid <= 4:
+                continue
+            if proc.normalized_name in PROTECTED_SYSTEM_PROCESSES:
+                logger.debug(
+                    "Skipping priority boost for protected process %s (pid=%d).",
+                    proc.name,
+                    proc.pid,
+                )
+                continue
+            seen_pids.add(proc.pid)
+
+            handle = kernel32.OpenProcess(access, False, proc.pid)
+            if not handle:
+                logger.debug("OpenProcess denied/failed for game %s (pid=%d).", proc.name, proc.pid)
+                continue
+            try:
+                prio_ok = bool(kernel32.SetPriorityClass(handle, HIGH_PRIORITY_CLASS))
+                throttle = PROCESS_POWER_THROTTLING_STATE(
+                    Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    StateMask=0x0,
+                )
+                throttle_ok = bool(
+                    kernel32.SetProcessInformation(
+                        handle,
+                        PROCESS_POWER_THROTTLING_CLASS,
+                        ctypes.byref(throttle),
+                        ctypes.sizeof(throttle),
+                    )
+                )
+                if prio_ok or throttle_ok:
+                    boosted.append(proc.pid)
+                    logger.info(
+                        "[ENTER] Boosted game process %s (pid=%d, high_priority=%s, ecoqos_disabled=%s)",
+                        proc.name,
+                        proc.pid,
+                        prio_ok,
+                        throttle_ok,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "[ERROR] Failed to boost game process %s (pid=%d): %s",
+                    proc.name,
+                    proc.pid,
+                    exc,
+                )
+            finally:
+                kernel32.CloseHandle(handle)
+
+        return boosted
+
+    def restore_game_processes(self, pids: list[int]) -> list[int]:
+        """Restore NORMAL_PRIORITY_CLASS and clear EcoQoS mask on still-running boosted PIDs."""
+        restored: list[int] = []
+        if not pids:
+            return restored
+
+        kernel32 = ctypes.windll.kernel32
+        access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+
+        for pid in dict.fromkeys(pids):
+            if pid <= 4:
+                continue
+            handle = kernel32.OpenProcess(access, False, pid)
+            if not handle:
+                # Expected when game has already exited
+                continue
+            try:
+                prio_ok = bool(kernel32.SetPriorityClass(handle, NORMAL_PRIORITY_CLASS))
+                throttle = PROCESS_POWER_THROTTLING_STATE(
+                    Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask=0x0,
+                    StateMask=0x0,
+                )
+                throttle_ok = bool(
+                    kernel32.SetProcessInformation(
+                        handle,
+                        PROCESS_POWER_THROTTLING_CLASS,
+                        ctypes.byref(throttle),
+                        ctypes.sizeof(throttle),
+                    )
+                )
+                if prio_ok or throttle_ok:
+                    restored.append(pid)
+                    logger.info(
+                        "[REVERT] Restored game process priority/throttling (pid=%d, normal=%s, throttle_cleared=%s)",
+                        pid,
+                        prio_ok,
+                        throttle_ok,
+                    )
+            except Exception as exc:
+                logger.warning("[ERROR] Failed to restore priority for pid=%d: %s", pid, exc)
+            finally:
+                kernel32.CloseHandle(handle)
+
+        return restored
+
+    # ------------------------------------------------------------------
+    # 2. Pause/Resume GPU & Disk-Heavy Utilities (Wallpaper Engine, OneDrive)
+    # ------------------------------------------------------------------
+    def pause_background_utilities(
+        self, processes: list[ProcessInfo]
+    ) -> list[PausedUtilityRecord]:
+        paused: list[PausedUtilityRecord] = []
+        handled_utilities: set[str] = set()
+
+        for proc in processes:
+            spec = PAUSABLE_UTILITIES.get(proc.normalized_name)
+            if spec is None:
+                continue
+            utility_id, pause_args, _resume_args = spec
+            if utility_id in handled_utilities:
+                continue
+            if not proc.exe:
+                logger.debug("Skipping pause for %s (pid=%d): no executable path.", proc.name, proc.pid)
+                continue
+
+            cmd = [proc.exe, *pause_args]
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                    creationflags=_subprocess_creation_flags(),
+                )
+                if res.returncode == 0:
+                    record = PausedUtilityRecord(
+                        utility=utility_id,
+                        process_name=proc.name,
+                        exe=proc.exe,
+                    )
+                    paused.append(record)
+                    handled_utilities.add(utility_id)
+                    logger.info("[ENTER] Paused background utility %s (%s)", utility_id, proc.exe)
+                else:
+                    logger.warning(
+                        "Utility pause command %s exited with code %d: %s",
+                        cmd,
+                        res.returncode,
+                        res.stderr.strip() or res.stdout.strip(),
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("[ERROR] Failed to pause %s (%s): %s", utility_id, cmd, exc)
+
+        return paused
+
+    def resume_background_utilities(self, records: list[PausedUtilityRecord]) -> list[str]:
+        resumed: list[str] = []
+        for record in records:
+            resume_args = UTILITY_RESUME_ARGS.get(record.utility)
+            if not resume_args or not record.exe:
+                continue
+            cmd = [record.exe, *resume_args]
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                    creationflags=_subprocess_creation_flags(),
+                )
+                if res.returncode == 0:
+                    resumed.append(record.utility)
+                    logger.info("[REVERT] Resumed background utility %s (%s)", record.utility, record.exe)
+                else:
+                    logger.warning(
+                        "Utility resume command %s exited with code %d: %s",
+                        cmd,
+                        res.returncode,
+                        res.stderr.strip() or res.stdout.strip(),
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("[ERROR] Failed to resume %s (%s): %s", record.utility, cmd, exc)
+        return resumed
+
+    # ------------------------------------------------------------------
+    # 3. Disable Silent Background Game DVR & Force Windows Game Mode (HKCU)
+    # ------------------------------------------------------------------
+    def _read_hkcu_dword(self, subkey: str, value_name: str) -> tuple[bool, int | None]:
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, value_name)
+                return True, int(val)
+        except FileNotFoundError:
+            return False, None
+        except OSError as exc:
+            logger.warning("Could not read HKCU\\%s\\%s: %s", subkey, value_name, exc)
+            return False, None
+
+    def _write_hkcu_dword(
+        self,
+        subkey: str,
+        value_name: str,
+        value: int | None,
+        *,
+        delete: bool = False,
+    ) -> bool:
+        import winreg
+
+        try:
+            with winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER,
+                subkey,
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                if delete:
+                    try:
+                        winreg.DeleteValue(key, value_name)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    assert value is not None
+                    winreg.SetValueEx(key, value_name, 0, winreg.REG_DWORD, int(value))
+            return True
+        except OSError as exc:
+            logger.warning("Could not write HKCU\\%s\\%s: %s", subkey, value_name, exc)
+            return False
+
+    def configure_game_dvr(self) -> list[RegistryValueSnapshot]:
+        snapshots: list[RegistryValueSnapshot] = []
+        for subkey, value_name, target_value in GAME_DVR_TARGETS:
+            existed, prev_val = self._read_hkcu_dword(subkey, value_name)
+            snapshots.append(
+                RegistryValueSnapshot(
+                    subkey=subkey,
+                    value_name=value_name,
+                    existed=existed,
+                    previous_value=prev_val,
+                )
+            )
+            ok = self._write_hkcu_dword(subkey, value_name, target_value, delete=False)
+            logger.info(
+                "[ENTER] Set HKCU\\%s\\%s=%d (was %s): %s",
+                subkey,
+                value_name,
+                target_value,
+                prev_val if existed else "<absent>",
+                "OK" if ok else "failed",
+            )
+        return snapshots
+
+    def restore_game_dvr(self, snapshots: list[RegistryValueSnapshot]) -> bool:
+        all_ok = True
+        for snap in snapshots:
+            if snap.existed and snap.previous_value is not None:
+                ok = self._write_hkcu_dword(
+                    snap.subkey,
+                    snap.value_name,
+                    snap.previous_value,
+                    delete=False,
+                )
+                logger.info(
+                    "[REVERT] Restored HKCU\\%s\\%s=%d: %s",
+                    snap.subkey,
+                    snap.value_name,
+                    snap.previous_value,
+                    "OK" if ok else "failed",
+                )
+            else:
+                ok = self._write_hkcu_dword(
+                    snap.subkey,
+                    snap.value_name,
+                    None,
+                    delete=True,
+                )
+                logger.info(
+                    "[REVERT] Deleted previously absent HKCU\\%s\\%s: %s",
+                    snap.subkey,
+                    snap.value_name,
+                    "OK" if ok else "failed",
+                )
+            all_ok = all_ok and ok
+        return all_ok
+
+    # ------------------------------------------------------------------
+    # 4. One-Shot Working Set RAM Trim (psapi.EmptyWorkingSet)
+    # ------------------------------------------------------------------
+    def trim_background_ram(
+        self,
+        processes: list[ProcessInfo],
+        *,
+        skip_pids: set[int],
+        skip_names: set[str],
+    ) -> int:
+        kernel32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        access = PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
+        protected_names = PROTECTED_SYSTEM_PROCESSES | {n.strip().lower() for n in skip_names if n.strip()}
+        my_pid = os.getpid()
+
+        trimmed = 0
+        seen_pids: set[int] = set()
+        for proc in processes:
+            if (
+                proc.pid in seen_pids
+                or proc.pid == my_pid
+                or proc.pid <= 4
+                or proc.pid in skip_pids
+                or proc.normalized_name in protected_names
+            ):
+                continue
+            seen_pids.add(proc.pid)
+
+            handle = kernel32.OpenProcess(access, False, proc.pid)
+            if not handle:
+                # Silently ignore AccessDenied for elevated/system processes
+                continue
+            try:
+                if psapi.EmptyWorkingSet(handle):
+                    trimmed += 1
+            except Exception:
+                pass
+            finally:
+                kernel32.CloseHandle(handle)
+
+        logger.info("[ENTER] Trimmed working set RAM on %d background process(es).", trimmed)
+        return trimmed
+

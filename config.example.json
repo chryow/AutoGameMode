@@ -3,6 +3,10 @@
   "exit_grace_seconds": 10.0,
   "relaunch_delay_seconds": 1.5,
   "revert_on_exit": true,
+  "boost_game_priority": true,
+  "pause_background_utilities": true,
+  "disable_background_recording": true,
+  "trim_background_ram": true,
   "log_level": "INFO",
   "log_file": null,
   "power": {

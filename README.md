@@ -26,16 +26,22 @@ Automatically optimizes Windows when a configured game (like **Valorant**, **Cou
    - Smartly selects the **root/main process** for multi-process Chromium/Electron apps (Chrome, Edge, Slack, Spotify) rather than `--type=renderer` helper subprocesses so relaunching works cleanly.
    - Optional **memory-threshold auto-close** (`auto_close_heavy.enabled`) sums RSS across all processes of an app and protects critical Windows system services + anti-cheat processes (`vgc.exe`, `vgtray.exe`, `EasyAntiCheat.exe`, etc.).
 
-5. **Windows Hardening & Zero-Install `.exe` Support**
-   - **No Console Flashes**: Every Windows subprocess call (`powercfg`, app relaunch) uses `CREATE_NO_WINDOW` (`0x08000000`) so fullscreen games never alt-tab or flicker.
+5. **User-Mode Windows Performance Optimizations (Zero Admin Rights, Anti-Cheat Safe)**
+   - **Game Priority & Anti-Power Throttling (`boost_game_priority`)**: Sets active watched game PIDs (and newly spawned game PIDs mid-session) to `HIGH_PRIORITY_CLASS` (never `REALTIME`) and disables Windows EcoQoS efficiency throttling via `SetProcessInformation(ProcessPowerThrottling)`, strictly skipping `PROTECTED_SYSTEM_PROCESSES` (`vgc.exe`, `EasyAntiCheat.exe`, etc.). Restores `NORMAL_PRIORITY_CLASS` and clears throttling on revert if still running.
+   - **Graceful Pause Without Killing (`pause_background_utilities`)**: Detects **Wallpaper Engine** (`wallpaper32.exe` / `wallpaper64.exe` → `-control pause` / `-control play`) and **OneDrive** (`OneDrive.exe` → `/pause` / `/resume`), pausing GPU/disk activity silently with `CREATE_NO_WINDOW` and resuming cleanly on revert or crash recovery.
+   - **Disable Silent Game DVR & Force Game Mode (`disable_background_recording`)**: Snapshots and sets `HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled=1`, `HKCU\Software\Microsoft\Windows\CurrentVersion\GameDVR\AppCaptureEnabled=0`, and `HKCU\System\GameConfigStore\HistoricalCaptureEnabled=0`, restoring exact original values (or deleting newly created values) on revert and crash recovery.
+   - **One-Shot Working Set RAM Trim (`trim_background_ram`)**: Calls `psapi.EmptyWorkingSet` once per activation on non-protected, non-game user processes to reclaim idle physical RAM without closing apps.
+
+6. **Windows Hardening & Zero-Install `.exe` Support**
+   - **No Console Flashes**: Every Windows subprocess call (`powercfg`, utility pause/resume, app relaunch) uses `CREATE_NO_WINDOW` (`0x08000000`) so fullscreen games never alt-tab or flicker.
    - **Single-Instance Guard**: Uses Windows named mutex `Local\AutoGameMode_SingleInstance` so launching a second instance exits cleanly without fighting over power plans or `state.json`.
    - **Live Config Reload**: Watches `config.json`'s modification time inside the poll loop—edits take effect immediately, and malformed JSON logs an `[ERROR]` while safely retaining the last valid config.
    - **Protected Tray & Peripheral Safelist**: `SmartDownloads.exe`, `AudioProfileSwitcher.exe`, anti-cheat services (`vgc.exe`, `EasyAntiCheat.exe`), and common audio/peripheral utilities (`VoiceMeeter`, `LGHUB`, `iCUE`, `RazerSynapse`, `StreamDeck`, `RTSS`, etc.) are protected from `auto_close_heavy`.
    - **Blind-Debugging Logs**: Writes rotating transition logs (`[INFO]`, `[ENTER]`, `[EXIT]`, `[REVERT]`, `[ERROR]`) to `gamemode.log` (512 KB max, 1 backup) and captures uncaught main/background thread exceptions to `crash.log`.
    - **Portable Frozen `.exe`**: Double-clicking `AutoGameMode-win-x64.exe` automatically creates `config.json` next to the `.exe` (falling back to `%LOCALAPPDATA%\AutoGameMode` if read-only) and starts silently in the system tray.
 
-6. **Crash & Reboot Safe**
-   - Persists the pre-game snapshot atomically to `state.json`. If your PC crashes or the watcher restarts after a game exits, it automatically reverts any stale Game Mode settings on startup.
+7. **Crash & Reboot Safe**
+   - Persists the complete pre-game snapshot (power plan, Focus Assist, Game DVR registry values, paused utilities, boosted PIDs, and closed apps) atomically to `state.json`. If your PC crashes or the watcher restarts after a game exits, it automatically reverts any stale Game Mode settings on startup.
 
 ---
 

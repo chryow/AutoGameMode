@@ -8,8 +8,10 @@ from game_mode.config import FocusAssistConfig, PowerConfig
 from game_mode.models import (
     ClosedAppRecord,
     FocusAssistSnapshot,
+    PausedUtilityRecord,
     PowerPlanInfo,
     ProcessInfo,
+    RegistryValueSnapshot,
 )
 
 
@@ -64,3 +66,43 @@ class PlatformBackend(ABC):
     @abstractmethod
     def relaunch_application(self, record: ClosedAppRecord) -> bool:
         """Relaunch a previously closed application."""
+
+    @abstractmethod
+    def boost_game_processes(self, processes: list[ProcessInfo]) -> list[int]:
+        """Raise game process priority to HIGH and disable EcoQoS power throttling.
+        Returns the list of boosted PIDs."""
+
+    @abstractmethod
+    def restore_game_processes(self, pids: list[int]) -> list[int]:
+        """Restore NORMAL priority and clear power throttling on still-running PIDs.
+        Returns the list of restored PIDs."""
+
+    @abstractmethod
+    def pause_background_utilities(
+        self, processes: list[ProcessInfo]
+    ) -> list[PausedUtilityRecord]:
+        """Gracefully pause GPU/disk-heavy utilities (e.g., Wallpaper Engine, OneDrive)
+        without terminating them."""
+
+    @abstractmethod
+    def resume_background_utilities(self, records: list[PausedUtilityRecord]) -> list[str]:
+        """Resume previously paused background utilities. Returns resumed utility names."""
+
+    @abstractmethod
+    def configure_game_dvr(self) -> list[RegistryValueSnapshot]:
+        """Snapshot and disable silent background Game DVR while enabling Windows Game Mode."""
+
+    @abstractmethod
+    def restore_game_dvr(self, snapshots: list[RegistryValueSnapshot]) -> bool:
+        """Restore captured GameBar / GameDVR / GameConfigStore registry values."""
+
+    @abstractmethod
+    def trim_background_ram(
+        self,
+        processes: list[ProcessInfo],
+        *,
+        skip_pids: set[int],
+        skip_names: set[str],
+    ) -> int:
+        """Perform a one-shot working set trim on non-protected, non-game user processes.
+        Returns the number of trimmed processes."""

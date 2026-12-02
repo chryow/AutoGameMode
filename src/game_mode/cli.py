@@ -146,6 +146,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
             )
         if snap.previous_focus_assist:
             print(f"  Focus Assist:   Enabled (method: {snap.previous_focus_assist.method_used})")
+        if snap.boosted_game_pids:
+            print(f"  Boosted PIDs:   {', '.join(str(p) for p in snap.boosted_game_pids)} (HIGH + EcoQoS off)")
+        if snap.paused_utilities:
+            print(f"  Paused apps:    {', '.join(u.utility for u in snap.paused_utilities)}")
+        if snap.previous_game_dvr:
+            print("  Game DVR:       Background recording disabled; Windows Game Mode enabled")
+        if snap.trimmed_process_count:
+            print(f"  RAM trimmed:    {snap.trimmed_process_count} background process(es)")
         if snap.closed_apps:
             names = ", ".join(
                 f"{a.name}{'*' if a.relaunch else ''}" for a in snap.closed_apps

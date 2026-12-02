@@ -223,6 +223,10 @@ class AppConfig:
     exit_grace_seconds: float = 10.0
     relaunch_delay_seconds: float = 1.5
     revert_on_exit: bool = True
+    boost_game_priority: bool = True
+    pause_background_utilities: bool = True
+    disable_background_recording: bool = True
+    trim_background_ram: bool = True
     state_file: str = field(default_factory=lambda: str(default_state_path()))
     log_level: str = "INFO"
     log_file: str | None = None
@@ -308,6 +312,10 @@ class AppConfig:
             exit_grace_seconds=float(raw.get("exit_grace_seconds", 10.0)),
             relaunch_delay_seconds=float(raw.get("relaunch_delay_seconds", 1.5)),
             revert_on_exit=bool(raw.get("revert_on_exit", True)),
+            boost_game_priority=bool(raw.get("boost_game_priority", True)),
+            pause_background_utilities=bool(raw.get("pause_background_utilities", True)),
+            disable_background_recording=bool(raw.get("disable_background_recording", True)),
+            trim_background_ram=bool(raw.get("trim_background_ram", True)),
             state_file=str(raw.get("state_file") or default_state_path()),
             log_level=str(raw.get("log_level", "INFO")).upper(),
             log_file=raw.get("log_file"),

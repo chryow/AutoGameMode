@@ -73,6 +73,49 @@ class FocusAssistSnapshot:
         )
 
 
+@dataclass(frozen=True)
+class PausedUtilityRecord:
+    """Tracks a background utility paused gracefully (e.g., Wallpaper Engine, OneDrive)."""
+
+    utility: str
+    process_name: str
+    exe: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PausedUtilityRecord:
+        return cls(
+            utility=str(data["utility"]),
+            process_name=str(data["process_name"]),
+            exe=str(data["exe"]),
+        )
+
+
+@dataclass(frozen=True)
+class RegistryValueSnapshot:
+    """Captured HKCU DWORD registry value prior to modification."""
+
+    subkey: str
+    value_name: str
+    existed: bool
+    previous_value: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RegistryValueSnapshot:
+        prev = data.get("previous_value")
+        return cls(
+            subkey=str(data["subkey"]),
+            value_name=str(data["value_name"]),
+            existed=bool(data.get("existed", False)),
+            previous_value=int(prev) if prev is not None else None,
+        )
+
+
 @dataclass
 class ClosedAppRecord:
     """Tracks an application closed by Game Mode so it can optionally be relaunched."""
@@ -112,6 +155,10 @@ class SessionSnapshot:
     applied_power_plan: PowerPlanInfo | None = None
     previous_focus_assist: FocusAssistSnapshot | None = None
     closed_apps: list[ClosedAppRecord] = field(default_factory=list)
+    boosted_game_pids: list[int] = field(default_factory=list)
+    paused_utilities: list[PausedUtilityRecord] = field(default_factory=list)
+    previous_game_dvr: list[RegistryValueSnapshot] = field(default_factory=list)
+    trimmed_process_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,6 +177,10 @@ class SessionSnapshot:
                 self.previous_focus_assist.to_dict() if self.previous_focus_assist else None
             ),
             "closed_apps": [app.to_dict() for app in self.closed_apps],
+            "boosted_game_pids": [int(pid) for pid in self.boosted_game_pids],
+            "paused_utilities": [u.to_dict() for u in self.paused_utilities],
+            "previous_game_dvr": [r.to_dict() for r in self.previous_game_dvr],
+            "trimmed_process_count": int(self.trimmed_process_count),
         }
 
     @classmethod
@@ -149,4 +200,12 @@ class SessionSnapshot:
                 FocusAssistSnapshot.from_dict(prev_focus) if prev_focus else None
             ),
             closed_apps=[ClosedAppRecord.from_dict(a) for a in data.get("closed_apps", [])],
+            boosted_game_pids=[int(pid) for pid in data.get("boosted_game_pids", [])],
+            paused_utilities=[
+                PausedUtilityRecord.from_dict(u) for u in data.get("paused_utilities", [])
+            ],
+            previous_game_dvr=[
+                RegistryValueSnapshot.from_dict(r) for r in data.get("previous_game_dvr", [])
+            ],
+            trimmed_process_count=int(data.get("trimmed_process_count", 0)),
         )
