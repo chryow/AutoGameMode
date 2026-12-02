@@ -252,6 +252,8 @@ class TestPauseResumeBackgroundUtilities(unittest.TestCase):
 
         with (
             mock.patch.object(sys, "platform", "win32"),
+            mock.patch("os.path.isfile", return_value=True),
+            mock.patch("os.path.islink", return_value=False),
             mock.patch("subprocess.run", return_value=ok_res) as mock_run,
         ):
             paused = platform.pause_background_utilities(procs)
@@ -274,6 +276,8 @@ class TestPauseResumeBackgroundUtilities(unittest.TestCase):
         # Verify resume calls with CREATE_NO_WINDOW
         with (
             mock.patch.object(sys, "platform", "win32"),
+            mock.patch("os.path.isfile", return_value=True),
+            mock.patch("os.path.islink", return_value=False),
             mock.patch("subprocess.run", return_value=ok_res) as mock_run_resume,
         ):
             resumed = platform.resume_background_utilities(paused)

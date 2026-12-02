@@ -93,6 +93,8 @@ class TestWindowsSubprocessFlags(unittest.TestCase):
 
         with (
             mock.patch.object(sys, "platform", "win32"),
+            mock.patch("os.path.isfile", return_value=True),
+            mock.patch("os.path.islink", return_value=False),
             mock.patch.object(platform, "list_processes", return_value=[]),
             mock.patch("subprocess.Popen") as mock_popen,
         ):
